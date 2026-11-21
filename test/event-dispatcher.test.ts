@@ -2115,6 +2115,44 @@ describe('Lark event dispatcher — durable primary processor', () => {
     runtime.close();
   });
 
+  it.each([
+    ['im.chat.member.bot.added_v1', 'added'],
+    ['im.chat.member.bot.deleted_v1', 'gone'],
+  ] as const)('holds %s ACK until the shared membership transition commits', async (eventName, kind) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    let release!: () => void;
+    const persisted = new Promise<void>(resolve => { release = resolve; });
+    const persistPrimaryGroupJoinMembership = vi.fn(() => persisted);
+    const localWork = vi.fn(async () => {});
+    const handlers = {
+      ...makeHandlers(), persistPrimaryGroupJoinMembership, handleBotAdded: localWork, handleChatGone: localWork,
+    };
+    const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', handlers, 'feishu', undefined, {
+      enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+    });
+    try {
+      runtime.connect();
+      let acked = false;
+      const callback = Promise.resolve(capturedHandlers[eventName]({
+        event_id: `evt-membership-${kind}`, chat_id: 'oc_shared_membership', create_time: '1700000000000',
+      })).then(() => { acked = true; });
+      await vi.waitFor(() => expect(persistPrimaryGroupJoinMembership).toHaveBeenCalledOnce());
+      expect(acked).toBe(false);
+      expect(localWork).not.toHaveBeenCalled();
+      expect(persistPrimaryGroupJoinMembership).toHaveBeenCalledWith(expect.objectContaining({
+        eventId: `evt-membership-${kind}`, kind, at: 1700000000000, appId: MY_APP_ID, chatId: 'oc_shared_membership',
+      }));
+      release();
+      await callback;
+      expect(acked).toBe(true);
+      await flushEventWork();
+      expect(localWork).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      runtime.close();
+    }
+  });
+
   it('durably accepts a first p2p message without primary recovery leadership', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID] });
     const enqueuePrimary = vi.fn(async () => ({ kind: 'inserted' as const }));

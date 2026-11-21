@@ -20,11 +20,12 @@ import { basename, dirname, join } from 'node:path';
 import { expandHome, validateWorkingDir } from './working-dir.js';
 import { config } from '../config.js';
 import { resolveAssistantSpawn } from './assistant-spawn.js';
+import { isPreparedGroupJoinSession } from './auto-start.js';
 import * as sessionStore from '../services/session-store.js';
 import { groupContextEpoch, groupContextForPrompt } from '../services/group-context-prompt.js';
 import { getRuntimeTask, scheduledWorkingDirSwapReason, updateRuntimeTaskState } from './scheduler.js';
 import * as messageQueue from '../services/message-queue.js';
-import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
+import { deleteMessage, downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
 import { forkWorker, sendWorkerInput, promoteQueuedActivationTail, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices } from './worker-pool.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
@@ -2822,6 +2823,17 @@ export async function staggeredRecoveryFork(
   }
 }
 
+/** The prepared join never handed off work. Close its route before trying the
+ * still-pending request again, and retract only its recorded bot-authored seed. */
+export function closePreparedGroupJoinSession(session: Session): void {
+  sessionStore.closeSession(session.sessionId);
+  if (session.larkAppId && session.groupJoinStart?.seedMessageId) {
+    void deleteMessage(session.larkAppId, session.groupJoinStart.seedMessageId).catch(error => {
+      logger.warn(`[auto-start:入群] could not withdraw prepared join seed for ${session.sessionId}: ${error}`);
+    });
+  }
+}
+
 export async function restoreActiveSessions(
   activeSessions: Map<string, DaemonSession>,
   quarantinedSessionIds: ReadonlySet<string> = new Set(),
@@ -2847,6 +2859,14 @@ export async function restoreActiveSessions(
   let active = sessions
     .filter(s => {
       if (s.status !== 'active') return false;
+      if (isPreparedGroupJoinSession(s)) {
+        try {
+          closePreparedGroupJoinSession(s);
+        } catch (error) {
+          logger.warn(`[auto-start:入群] could not close prepared join ${s.sessionId}; pending scan can retry: ${error}`);
+        }
+        return false;
+      }
       if (s.workspaceRetirement) {
         logger.info(`Skipping workspace-retired session ${s.sessionId} during restore (operationId=${s.workspaceRetirement.operationId})`);
         return false;

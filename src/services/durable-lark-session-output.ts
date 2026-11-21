@@ -3,8 +3,7 @@ import type {
   DurableOutboxMessage,
   DurableOutboxStore,
 } from './durable-coordination.js';
-import type { DurableLarkAdmissionReceipt } from './durable-lark-admission.js';
-import type { DurableLarkMessageClaim } from './durable-inbox-shadow.js';
+import type { DurableLarkAdmissionIdentity, DurableLarkAdmissionReceipt } from './durable-lark-admission.js';
 import type { DurableSessionFacade } from './durable-session-facade.js';
 import {
   enqueueDurableOutboxWithSettlement,
@@ -34,7 +33,7 @@ export type DurableLarkSessionOutputResult =
 export async function enqueueDurableLarkSessionOutput(input: {
   facade: DurableSessionFacade;
   store: DurableOutboxStore;
-  inbound: DurableLarkMessageClaim;
+  inbound: DurableLarkAdmissionIdentity;
   session: Session;
   message: DurableOutboxMessage;
   intervalMs?: number;

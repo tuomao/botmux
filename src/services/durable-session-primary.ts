@@ -15,7 +15,9 @@ import type {
   DurableLarkSessionControlClaim,
 } from './durable-lark-session-control.js';
 import {
+  durableGroupJoinEventId,
   durableLarkAdmissionReceipt,
+  type DurableLarkAdmissionIdentity,
   type DurableLarkAdmissionReceipt,
 } from './durable-lark-admission.js';
 
@@ -148,7 +150,9 @@ function parseAdmission(
   };
   const receiveEventId = `im.message.receive_v1:${admission.larkAppId}:${admission.messageId}`;
   const updatedEventPrefix = `im.message.updated_v1:${admission.larkAppId}:`;
+  const joinEventId = durableGroupJoinEventId(admission.larkAppId, admission.messageId);
   if ((admission.eventId !== receiveEventId
+        && admission.eventId !== joinEventId
         && (!admission.eventId.startsWith(updatedEventPrefix)
           || admission.eventId.length === updatedEventPrefix.length))
       || !admission.partitionKey.startsWith(`lark-message-routing:${admission.larkAppId}:`)) {
@@ -203,7 +207,7 @@ function primarySessionIdentity(session: Session, expectedAppId?: string): {
 
 export function durablePrimarySessionProjection(
   session: Session,
-  message: DurableLarkMessageClaim,
+  message: DurableLarkAdmissionIdentity,
 ): { sessionKey: string; value: DurableJson } {
   const identity = primarySessionIdentity(session, message.larkAppId);
   const admission: DurablePrimarySessionAdmission = {
@@ -543,8 +547,9 @@ export async function checkpointDurableLarkSession(input: {
  */
 export async function admitDurableLarkSession(input: {
   facade: DurableSessionFacade;
-  message: DurableLarkMessageClaim;
+  message: DurableLarkAdmissionIdentity;
   session: Session;
+  assertCurrent?: () => void;
 }): Promise<DurableLarkSessionAdmissionResult> {
   const confirmation = input.session.codexEffortTaskConfirmations?.find(item => item.messageId === input.message.messageId);
   const snapshot = confirmation ? { ...input.session, codexEffortTaskConfirmations:
@@ -553,7 +558,10 @@ export async function admitDurableLarkSession(input: {
   const next = projection.value as unknown as DurablePrimarySessionProjection;
   const written = await input.facade.writeExactFromCurrent(
     projection.sessionKey,
-    current => mergePrimaryProjection(current, next),
+    current => {
+      input.assertCurrent?.();
+      return mergePrimaryProjection(current, next);
+    },
   );
   if (written.kind !== 'written' && written.kind !== 'unchanged') return written;
   if (written.coalescedCount !== 1) {

@@ -4,13 +4,27 @@
  * Run: pnpm vitest run test/group-join-shared-routing.test.ts
  */
 import { cardVisibleText } from './helpers/card-visible-text.js';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { t } from '../src/i18n/index.js';
+import { createPendingGroupJoinStore } from '../src/core/group-join-pending.js';
+import { createDurableGroupJoinCoordinator } from '../src/services/durable-group-join.js';
+import { createDurableSessionFacade } from '../src/services/durable-session-facade.js';
+import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import { startDurableLarkPrimaryIngress } from '../src/services/durable-lark-primary-ingress.js';
+
+const historyProbe = {
+  message_id: 'om_group_history_probe',
+  create_time: '1700000000000',
+  msg_type: 'interactive',
+  sender: { id: 'cli_alert_source', id_type: 'app_id', sender_type: 'app' },
+  body: { content: '{"title":"E2E alarm from another application"}' },
+};
 
 const mocks = vi.hoisted(() => ({
+  pendingUnlinkFailure: { path: undefined as string | undefined },
   forkWorker: vi.fn(),
   registerHostAsk: vi.fn(),
   getAvailableBots: vi.fn(async () => []),
@@ -26,11 +40,28 @@ const mocks = vi.hoisted(() => ({
   downloadResources: vi.fn(async () => ({ attachments: [] as any[], needLogin: false })),
   deleteMessage: vi.fn(async () => true),
   listChatMemberOpenIds: vi.fn(async () => ['ou_owner']),
-  listChatMessages: vi.fn(async () => [] as any[]),
+  listChatMessages: vi.fn(async (_appId: string, _chatId: string, _pageSize: number) => [] as any[]),
+  historyPage: vi.fn<(appId: string, params: {
+    container_id_type: string; container_id: string; page_size: number; page_token?: string;
+  }) => Promise<{ code: number; data: { items: any[]; page_token?: string } }>>(),
   replyMessage: vi.fn(async () => 'om_reply'),
   scanMultipleProjects: vi.fn(() => [] as Array<{ name: string; path: string; type: 'repo' | 'worktree'; branch: string }>),
   sendMessage: vi.fn(async () => 'om_join_seed'),
 }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    unlinkSync(path: Parameters<typeof actual.unlinkSync>[0]) {
+      if (path === mocks.pendingUnlinkFailure.path) {
+        mocks.pendingUnlinkFailure.path = undefined;
+        throw Object.assign(new Error('injected pending cleanup failure'), { code: 'EACCES' });
+      }
+      return actual.unlinkSync(path);
+    },
+  };
+});
 
 vi.mock('../src/core/ask-broker.js', async () => ({
   ...await vi.importActual<any>('../src/core/ask-broker.js'),
@@ -38,7 +69,16 @@ vi.mock('../src/core/ask-broker.js', async () => ({
 }));
 
 vi.mock('@larksuiteoapi/node-sdk', () => {
-  class FakeClient { constructor(public opts: Record<string, unknown>) {} }
+  class FakeClient {
+    constructor(public opts: Record<string, unknown>) {}
+
+    request({ url, params }: { url: string; params: Parameters<typeof mocks.historyPage>[1] }) {
+      if (url === '/open-apis/im/v1/messages' && params?.container_id_type === 'chat') {
+        return mocks.historyPage(String(this.opts.appId), params);
+      }
+      throw new Error(`unexpected request in group join fixture: ${url}`);
+    }
+  }
   class FakeWSClient { start() {} }
   class FakeEventDispatcher { register() {} }
   return {
@@ -109,7 +149,8 @@ async function loadModules() {
   const interruptions = await import('../src/core/cross-principal-interruption-store.js');
   const identities = await import('../src/im/lark/identity-cache.js');
   const replyTarget = await import('../src/core/reply-target.js');
-  return { collaborationModeStore, daemon, registry, types, policy, interruptions, sessionStore, identities, replyTarget };
+  const { restoreActiveSessions } = await import('../src/core/session-manager.js');
+  return { collaborationModeStore, daemon, registry, types, policy, interruptions, sessionStore, identities, replyTarget, restoreActiveSessions };
 }
 
 beforeAll(async () => {
@@ -119,7 +160,7 @@ beforeAll(async () => {
   allowJoinHook = `"${process.execPath}" "${hookPath}"`;
   process.env.SESSION_DATA_DIR = tempDir('sessions');
   modules = await loadModules();
-}, 30_000);
+}, 60_000);
 
 beforeEach(() => {
   delete process.env.BOTMUX_HOOKS_JSON;
@@ -127,7 +168,8 @@ beforeEach(() => {
   modules.daemon.__testOnly_activeSessions.clear();
   modules.daemon.__testOnly_setAutoStartJoinReadyMaxWaitMs();
   vi.clearAllMocks();
-  mocks.forkWorker.mockReset();
+  mocks.pendingUnlinkFailure.path = undefined;
+  mocks.forkWorker.mockReset().mockReturnValue(true);
   mocks.getChatContext.mockImplementation(async (_appId: string, chatId: string) => ({
     chatId,
     name: '【Pippit】【BUG】测试群',
@@ -144,7 +186,11 @@ beforeEach(() => {
   // 遗留的 mockResolvedValueOnce 队列——遗留值会被下一个用例的第一次调用吃掉，
   // 让"锚到哪条消息"的断言对着别的用例的夹具通过（顺序相关的假绿）。
   mocks.listChatMessages.mockReset();
-  mocks.listChatMessages.mockResolvedValue([]);
+  mocks.listChatMessages.mockResolvedValue([historyProbe]);
+  mocks.historyPage.mockReset().mockImplementation(async (appId, params) => {
+    const messages = await mocks.listChatMessages(appId, params.container_id, params.page_size);
+    return { code: 0, data: { items: [...messages].reverse() } };
+  });
   mocks.replyMessage.mockResolvedValue('om_reply');
   mocks.scanMultipleProjects.mockReturnValue([]);
   mocks.sendMessage.mockResolvedValue('om_join_seed');
@@ -194,11 +240,12 @@ describe('handleBotAdded — 默认入群任务', () => {
     const [ds, input] = mocks.forkWorker.mock.calls[0];
     const userMessage = input.content.match(/<user_message>\s*([\s\S]*?)\s*<\/user_message>/)?.[1];
     const defaultTask = t('daemon.auto_start_join_prompt', undefined, lang);
-    expect(userMessage?.trim()).toBe(defaultTask);
+    expect(userMessage?.trim()).toContain(defaultTask);
+    expect(userMessage).toContain(historyProbe.message_id);
     expect(userMessage?.trim()).not.toBe('');
     expect(ds.session.title).toBe(t('daemon.auto_start_join_title', undefined, lang));
     if (cliId === 'codex-app') {
-      expect(input.codexAppInput.text).toBe(defaultTask);
+      expect(input.codexAppInput.text).toContain(defaultTask);
     }
   });
 
@@ -574,8 +621,8 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
 
   it('starts without sender or caller authority when the join event has no operator', async () => {
     const { daemon, registry, types } = modules;
-    const appId = 'app_join_no_operator';
-    const chatId = 'oc_join_no_operator';
+    const appId = 'app_gated_join_no_operator';
+    const chatId = 'oc_gated_join_no_operator';
     mocks.forkWorker.mockReturnValueOnce(true);
     process.env.BOTMUX_HOOKS_JSON = JSON.stringify([{
       event: 'chat.bot_added', mode: 'sync', command: allowJoinHook, onError: 'deny',
@@ -1071,6 +1118,7 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
     });
     mocks.forkWorker.mockImplementation((ds: any) => {
       ds.worker = { killed: false, send: vi.fn() };
+      return true;
     });
     registry.registerBot({
       larkAppId: appId,
@@ -1149,6 +1197,7 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
     });
     mocks.forkWorker.mockImplementation((ds: any) => {
       ds.worker = { killed: false, send: vi.fn() };
+      return true;
     });
     registry.registerBot({
       larkAppId: appId,
@@ -1264,6 +1313,7 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
     });
     mocks.forkWorker.mockImplementation((ds: any) => {
       ds.worker = { killed: false, send: vi.fn() };
+      return true;
     });
     registry.registerBot({
       larkAppId: appId,
@@ -1344,6 +1394,7 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
     });
     mocks.forkWorker.mockImplementation((ds: any) => {
       ds.worker = { killed: false, send: vi.fn() };
+      return true;
     });
     registry.registerBot({
       larkAppId: appId,
@@ -1511,6 +1562,7 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
     });
     mocks.forkWorker.mockImplementation((ds: any) => {
       ds.worker = { killed: false, send: vi.fn() };
+      return true;
     });
     registry.registerBot({
       larkAppId: appId,
@@ -1716,7 +1768,7 @@ describe('handleBotAdded — autoStartOnGroupJoinAnchor', () => {
     },
   );
 
-  it('latest-message 无可锚定消息时回退 reply mode（chat 平铺）', async () => {
+  it('latest-message 仅有系统消息时保持等待', async () => {
     const { daemon, types } = modules;
     const appId = 'app_join_anchor_empty';
     const chatId = 'oc_join_anchor_empty';
@@ -1725,12 +1777,12 @@ describe('handleBotAdded — autoStartOnGroupJoinAnchor', () => {
 
     await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
 
-    const ds = daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId));
-    expect(ds?.scope).toBe('chat');
+    expect(daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId))).toBeUndefined();
     expect(mocks.sendMessage).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
   });
 
-  it('latest-message 拉取消息失败时回退 reply mode（shared 照常发 seed）', async () => {
+  it('latest-message 历史查询失败后等待下一次成功的补查', async () => {
     const { daemon, types } = modules;
     const appId = 'app_join_anchor_error';
     const chatId = 'oc_join_anchor_error';
@@ -1739,13 +1791,13 @@ describe('handleBotAdded — autoStartOnGroupJoinAnchor', () => {
 
     await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
 
-    const ds = daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId));
-    expect(ds?.scope).toBe('chat');
-    expect(mocks.sendMessage).toHaveBeenCalledTimes(1);
-    expect(ds?.session.currentReplyTarget?.rootMessageId).toBe('om_join_seed');
+    expect(daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId))).toBeUndefined();
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    await daemon.__testOnly_pollPendingGroupJoins(appId);
+    expect(daemon.__testOnly_activeSessions.get(types.sessionKey(historyProbe.message_id, appId))?.scope).toBe('thread');
   });
 
-  it('new-topic 模式不受影响：照常发 seed 开独立话题，不拉历史消息', async () => {
+  it('new-topic 模式看到历史后按原路由发 seed 开独立话题', async () => {
     const { daemon, types } = modules;
     const appId = 'app_join_anchor_new_topic';
     const chatId = 'oc_join_anchor_new_topic';
@@ -1753,12 +1805,12 @@ describe('handleBotAdded — autoStartOnGroupJoinAnchor', () => {
 
     await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
 
-    expect(mocks.listChatMessages).not.toHaveBeenCalled();
+    expect(mocks.listChatMessages).toHaveBeenCalledTimes(1);
     expect(mocks.sendMessage).toHaveBeenCalledTimes(1);
     expect(daemon.__testOnly_activeSessions.get(types.sessionKey('om_join_seed', appId))?.scope).toBe('thread');
   });
 
-  it('未配置时保持现有行为，不拉历史消息', async () => {
+  it('默认只以历史为开工信号，回复仍采用 chat 路由', async () => {
     const { daemon, types } = modules;
     const appId = 'app_join_anchor_default';
     const chatId = 'oc_join_anchor_default';
@@ -1767,7 +1819,7 @@ describe('handleBotAdded — autoStartOnGroupJoinAnchor', () => {
 
     await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
 
-    expect(mocks.listChatMessages).not.toHaveBeenCalled();
+    expect(mocks.listChatMessages).toHaveBeenCalledTimes(1);
     expect(daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId))?.scope).toBe('chat');
   });
 
@@ -1806,6 +1858,539 @@ describe('handleBotAdded — autoStartOnGroupJoinAnchor', () => {
     const ds = daemon.__testOnly_activeSessions.get(types.sessionKey('om_context_card', appId));
     expect(ds?.scope).toBe('thread');
     expect(ds?.session.rootMessageId).toBe('om_context_card');
+  });
+});
+
+describe('pending group join', () => {
+  async function restartDaemon(appId: string) {
+    const botConfig = modules.registry.getBot(appId).config;
+    vi.resetModules();
+    const restarted = await loadModules();
+    restarted.registry.registerBot(botConfig);
+    return restarted;
+  }
+
+  function fixture(suffix: string, extra: Record<string, unknown> = {}) {
+    const { daemon, registry, types } = modules;
+    const appId = `app_pending_join_${suffix}`;
+    const chatId = `oc_pending_join_${suffix}`;
+    const store = createPendingGroupJoinStore(process.env.SESSION_DATA_DIR!, appId);
+    registry.registerBot({
+      larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: ['ou_owner'],
+      defaultWorkingDir: tempDir(`repo-${appId}`), regularGroupReplyMode: 'new-topic',
+      autoStartOnGroupJoin: true,
+      ...extra,
+    });
+    const added = () => daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+    const tick = () => daemon.__testOnly_pollPendingGroupJoins(appId);
+    function inbound(messageId: string, durable = false, senderOpenId = 'ou_owner') {
+      const admission = { admitted: false };
+      const turn = daemon.__testOnly_handleNewTopic({
+        sender: { sender_id: { open_id: senderOpenId }, sender_type: 'user' },
+        message: {
+          message_id: messageId, chat_id: chatId, chat_type: 'group', message_type: 'text',
+          content: JSON.stringify({ text: '用户发来的正常业务消息' }),
+          create_time: String(Date.now()),
+        },
+      }, {
+        larkAppId: appId, chatId, messageId, chatType: 'group',
+        scope: 'thread', anchor: messageId, replyRootId: messageId, ingressAdmission: admission,
+        ...(durable ? { durablePrimaryDispatch: { attempt: 1, signal: new AbortController().signal } } : {}),
+      });
+      return turn.then(() => admission.admitted);
+    }
+    return { appId, chatId, store, added, tick, inbound, daemon, registry, types };
+  }
+
+  it('persists before history, waits through system, self and recalled messages and polls only pending chats', async () => {
+    const { appId, chatId, store, added, tick, daemon, registry, types } = fixture('history');
+    registry.getBot(appId).botOpenId = 'ou_self';
+    mocks.listChatMessages.mockImplementationOnce(async () => {
+      expect(store.read(chatId)).toBeDefined();
+      return [
+        { ...historyProbe, message_id: 'om_system', msg_type: 'system' },
+        { ...historyProbe, message_id: 'om_recalled', deleted: true },
+        { ...historyProbe, message_id: 'om_self_app', sender: { id: appId } },
+        { ...historyProbe, message_id: 'om_self_open', sender: { id: 'ou_self' } },
+      ];
+    });
+    await added();
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(daemon.__testOnly_activeSessions.size).toBe(0);
+
+    // No websocket event was dispatched. The next history-only tick starts once.
+    await tick();
+    const session = daemon.__testOnly_activeSessions.get(types.sessionKey('om_join_seed', appId));
+    expect(session?.session.groupJoinStart).toMatchObject({ sourceMessageId: historyProbe.message_id, admitted: true });
+    expect(mocks.forkWorker.mock.calls[0]?.[1].content).toContain('E2E alarm from another application');
+    expect(store.read(chatId)).toBeUndefined();
+    await tick();
+    expect(mocks.listChatMessages).toHaveBeenCalledTimes(2);
+    expect(mocks.forkWorker).toHaveBeenCalledOnce();
+  });
+
+  it('finds a business message beyond the first page of ineligible history and stops there', async () => {
+    const { appId, chatId, added, daemon, registry, store, types } = fixture('history_paged', {
+      regularGroupReplyMode: 'chat', autoStartOnGroupJoinAnchor: 'latest-message',
+    });
+    registry.getBot(appId).botOpenId = 'ou_self';
+    const newerInvalid = Array.from({ length: 50 }, (_, index) => ({
+      ...historyProbe,
+      message_id: `om_ineligible_${index}`,
+      create_time: String(1_700_000_000_050 - index),
+      ...(index % 2 === 0 ? { msg_type: 'system' } : { sender: { id: 'ou_self' } }),
+    }));
+    mocks.listChatMessages.mockResolvedValueOnce([...newerInvalid].reverse());
+    mocks.historyPage
+      .mockResolvedValueOnce({ code: 0, data: { items: newerInvalid, page_token: 'older' } })
+      .mockResolvedValueOnce({
+        code: 0,
+        data: {
+          items: [historyProbe, { ...historyProbe, message_id: 'om_even_older', create_time: '1699999999999' }],
+          page_token: 'unnecessary',
+        },
+      });
+
+    await added();
+
+    expect(mocks.historyPage.mock.calls.map(([, params]) => params.page_token)).toEqual([undefined, 'older']);
+    const joined = daemon.__testOnly_activeSessions.get(types.sessionKey(historyProbe.message_id, appId));
+    expect(joined?.session.groupJoinStart).toMatchObject({ sourceMessageId: historyProbe.message_id, admitted: true });
+    expect(mocks.forkWorker).toHaveBeenCalledOnce();
+    expect(store.read(chatId)).toBeUndefined();
+  });
+
+  it.each([true, false])('lets live ingress win while the seed POST is in flight (withdrawn=%s)', async (withdrawn) => {
+    const { appId, chatId, store, added, inbound, tick, daemon, types } = fixture(`seed_race_${withdrawn}`);
+    let release!: (id: string) => void;
+    let started!: () => void;
+    const seed = new Promise<string>(resolve => { release = resolve; });
+    const seedInFlight = new Promise<void>(resolve => { started = resolve; });
+    mocks.sendMessage.mockImplementationOnce(async () => { started(); return seed; });
+    mocks.deleteMessage.mockResolvedValueOnce(withdrawn);
+    const join = added();
+    await seedInFlight;
+    expect(await inbound('om_first_live_input')).toBe(true);
+    release('om_join_seed');
+    await join;
+    expect(mocks.forkWorker).toHaveBeenCalledOnce();
+    expect(mocks.deleteMessage).toHaveBeenCalledWith(appId, 'om_join_seed');
+    expect(daemon.__testOnly_activeSessions.has(types.sessionKey('om_first_live_input', appId))).toBe(true);
+    expect(daemon.__testOnly_activeSessions.has(types.sessionKey('om_join_seed', appId))).toBe(false);
+    expect(modules.sessionStore.listSessions().filter(session => session.larkAppId === appId && session.chatId === chatId))
+      .toHaveLength(1);
+    expect(store.read(chatId)).toBeUndefined();
+    await tick();
+    expect(mocks.forkWorker).toHaveBeenCalledOnce();
+  });
+
+  it('keeps pending when a normal input is rejected', async () => {
+    const { chatId, store, added, inbound, tick } = fixture('reject');
+    mocks.listChatMessages.mockResolvedValueOnce([]);
+    await added();
+    const request = store.read(chatId);
+    expect(await inbound('om_rejected_live_input', false, 'ou_not_allowed')).toBe(false);
+    expect(store.read(chatId)).toEqual(request);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    await tick();
+    expect(mocks.forkWorker).toHaveBeenCalledOnce();
+    expect(store.read(chatId)).toBeUndefined();
+  });
+
+  it('ignores the late source without reporting a fabricated durable primary admission', async () => {
+    const { appId, added, inbound, daemon, types } = fixture('late_source');
+    await added();
+    expect(await inbound(historyProbe.message_id, true)).toBe(false);
+    expect(daemon.__testOnly_activeSessions.has(types.sessionKey(historyProbe.message_id, appId))).toBe(false);
+    expect(daemon.__testOnly_activeSessions.has(types.sessionKey('om_join_seed', appId))).toBe(true);
+    expect(mocks.forkWorker).toHaveBeenCalledOnce();
+  });
+
+  it('recovers a pending request after reload and then discards stale cleanup from a completed join', async () => {
+    const { appId, chatId, store, added, tick, daemon } = fixture('restart');
+    mocks.listChatMessages.mockResolvedValueOnce([]);
+    await added();
+    const persisted = store.read(chatId)!;
+    expect(persisted).toBeDefined();
+    modules.sessionStore.init('test-app');
+    await tick();
+    expect(store.read(chatId)).toBeUndefined();
+    const path = join(process.env.SESSION_DATA_DIR!, 'pending-group-joins', `app-${appId}`, `${chatId}.json`);
+    writeFileSync(path, JSON.stringify(persisted));
+    daemon.__testOnly_activeSessions.clear();
+    modules.sessionStore.init('test-app');
+    await tick();
+    expect(store.read(chatId)).toBeUndefined();
+    expect(mocks.listChatMessages).toHaveBeenCalledTimes(2);
+    expect(mocks.forkWorker).toHaveBeenCalledOnce();
+  });
+
+  it.each(['removed', 'disabled', 'excluded'] as const)('cancels in-flight history when %s', async (how) => {
+    const { appId, chatId, store, added, tick, daemon, registry } = fixture(`cancel_${how}`);
+    let release!: (messages: any[]) => void;
+    let started!: () => void;
+    const history = new Promise<any[]>(resolve => { release = resolve; });
+    const historyInFlight = new Promise<void>(resolve => { started = resolve; });
+    mocks.listChatMessages.mockImplementationOnce(async () => { started(); return history; });
+    const join = added();
+    await historyInFlight;
+    if (how === 'removed') daemon.__testOnly_cancelPendingGroupJoin(appId, chatId);
+    if (how === 'disabled') registry.getBot(appId).config.autoStartOnGroupJoin = false;
+    if (how === 'excluded') registry.getBot(appId).config.autoStartExcludedChats = [chatId];
+    await tick();
+    expect(store.read(chatId)).toBeUndefined();
+    registry.getBot(appId).config.autoStartOnGroupJoin = true;
+    registry.getBot(appId).config.autoStartExcludedChats = [];
+    release([historyProbe]);
+    await join;
+    await tick();
+    expect(store.read(chatId)).toBeUndefined();
+    expect(mocks.listChatMessages).toHaveBeenCalledOnce();
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('does not start a cancelled join after reload when unlink fails', async () => {
+    const { appId, chatId, store, added, daemon } = fixture('cancel_unlink');
+    mocks.listChatMessages.mockResolvedValueOnce([]);
+    await added();
+    const cancelled = store.read(chatId);
+    expect(cancelled).toBeDefined();
+    const path = join(process.env.SESSION_DATA_DIR!, 'pending-group-joins', `app-${appId}`, `${chatId}.json`);
+    mocks.pendingUnlinkFailure.path = path;
+    daemon.__testOnly_cancelPendingGroupJoin(appId, chatId);
+    expect(mocks.pendingUnlinkFailure.path).toBeUndefined();
+
+    const restarted = await restartDaemon(appId);
+    await restarted.daemon.__testOnly_pollPendingGroupJoins(appId);
+    expect(mocks.listChatMessages).toHaveBeenCalledOnce();
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(restarted.daemon.__testOnly_activeSessions.size).toBe(0);
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ id: cancelled!.id, cancelled: true });
+
+    // A subsequent add can replace the tombstone with a new generation.
+    const readded = store.enqueue(chatId, 'ou_owner');
+    expect(readded.id).not.toBe(cancelled!.id);
+    store.remove(cancelled!);
+    expect(store.read(chatId)).toEqual(readded);
+  });
+
+  it('retries after restore closes a join interrupted before worker dispatch', async () => {
+    const { appId, chatId, store, added } = fixture('restore_prepared');
+    let release!: () => void;
+    let entered!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    const beforeFork = new Promise<void>(resolve => { entered = resolve; });
+    mocks.getAvailableBots.mockImplementationOnce(async () => {
+      entered();
+      await waiting;
+      return [];
+    });
+    mocks.sendMessage.mockResolvedValueOnce('om_prepared_join_seed');
+    const joining = added();
+    try {
+      await Promise.race([beforeFork, joining.then(() => {
+        throw new Error('group join finished before reaching the pre-fork checkpoint');
+      })]);
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      const original = modules.sessionStore.listSessions().find(session => session.chatId === chatId)!;
+      expect(original.groupJoinStart).toMatchObject({ dispatchState: 'prepared', requestId: store.read(chatId)?.id });
+
+      const restarted = await restartDaemon(appId);
+      const routes = restarted.daemon.__testOnly_activeSessions;
+      await restarted.restoreActiveSessions(routes);
+      expect(restarted.sessionStore.getSession(original.sessionId)?.status).toBe('closed');
+      expect(mocks.deleteMessage).toHaveBeenCalledWith(appId, 'om_prepared_join_seed');
+      expect(store.read(chatId)).toBeDefined();
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+
+      await restarted.daemon.__testOnly_pollPendingGroupJoins(appId);
+      expect(mocks.forkWorker).toHaveBeenCalledOnce();
+      expect(store.read(chatId)).toBeUndefined();
+      const winner = routes.get(restarted.types.sessionKey('om_join_seed', appId))?.session;
+      expect(winner?.sessionId).not.toBe(original.sessionId);
+      expect(winner?.groupJoinStart?.admitted).toBe(true);
+    } finally {
+      release();
+      await joining;
+    }
+  });
+
+  it('keeps the original session after restore if worker admission was not persisted', async () => {
+    const { appId, chatId, store, added } = fixture('restore_dispatching');
+    const updateSession = modules.sessionStore.updateSession;
+    const spy = vi.spyOn(modules.sessionStore, 'updateSession').mockImplementation(session => {
+      if (session.chatId === chatId && session.groupJoinStart?.admitted) {
+        throw new Error('injected admission receipt failure');
+      }
+      updateSession(session);
+    });
+    try {
+      await added();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(mocks.forkWorker).toHaveBeenCalledOnce();
+    expect(store.read(chatId)).toBeDefined();
+
+    const restarted = await restartDaemon(appId);
+    const original = restarted.sessionStore.listSessions().find(session => session.chatId === chatId)!;
+    expect(original.groupJoinStart).toMatchObject({ dispatchState: 'dispatching' });
+    expect(original.groupJoinStart?.admitted).toBeUndefined();
+    await restarted.restoreActiveSessions(restarted.daemon.__testOnly_activeSessions);
+
+    await restarted.daemon.__testOnly_pollPendingGroupJoins(appId);
+    expect(store.read(chatId)).toBeUndefined();
+    expect(mocks.sendMessage).toHaveBeenCalledOnce();
+    expect(mocks.forkWorker).toHaveBeenCalledOnce();
+    expect(restarted.sessionStore.listSessions().filter(session => session.chatId === chatId).map(session => session.sessionId))
+      .toEqual([original.sessionId]);
+    expect(restarted.sessionStore.getSession(original.sessionId)?.status).toBe('active');
+  });
+
+  it('retries a failed startup without leaving a published session or orphan seed', async () => {
+    const { appId, chatId, store, added, tick, daemon, types } = fixture('fork_retry');
+    mocks.forkWorker.mockReturnValueOnce(false);
+    await added();
+    expect(store.read(chatId)).toBeDefined();
+    expect(daemon.__testOnly_activeSessions.has(types.sessionKey('om_join_seed', appId))).toBe(false);
+    expect(mocks.deleteMessage).toHaveBeenCalledWith(appId, 'om_join_seed');
+    await tick();
+    expect(store.read(chatId)).toBeUndefined();
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('primary group join across two daemons', () => {
+  async function replicas(suffix: string) {
+    const appId = `cli_primary_join_${suffix}`;
+    const chatId = `oc_primary_join_${suffix}`;
+    const previousDir = process.env.SESSION_DATA_DIR!;
+    const botConfig = {
+      larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code' as const,
+      allowedUsers: ['ou_owner'], autoStartOnGroupJoin: true,
+      defaultWorkingDir: tempDir(`repo-${appId}`), regularGroupReplyMode: 'new-topic' as const,
+    };
+    modules.registry.registerBot(botConfig);
+    vi.resetModules();
+    process.env.SESSION_DATA_DIR = tempDir(`replica-b-${suffix}`);
+    const second = await loadModules().finally(() => { process.env.SESSION_DATA_DIR = previousDir; });
+    second.registry.registerBot(botConfig);
+
+    const sharedDb = join(tempDir(`coord-${suffix}`), 'coordination.db');
+    let clock = Date.now();
+    function connect(instance: typeof modules) {
+      const store = new SqliteDurableCoordinationStore(sharedDb, { now: () => clock });
+      const facade = createDurableSessionFacade({ store });
+      const ingress = startDurableLarkPrimaryIngress({ store, larkAppId: appId, electionIntervalMs: 100 });
+      const group = createDurableGroupJoinCoordinator(store, appId);
+      const unregister = instance.daemon.__testOnly_registerDurableGroupJoin(appId, {
+        ...group, isHistoryLeader: () => ingress.status().kind === 'leader',
+      }, facade);
+      return {
+        store, group, instance, ingress,
+        async close() { unregister(); await ingress.stop(); await facade.stop(); await store.close(); },
+        tick: () => instance.daemon.__testOnly_pollPendingGroupJoins(appId),
+        async inbound(messageId = historyProbe.message_id) {
+          const ingressAdmission = { admitted: false, retryReason: undefined as string | undefined };
+          await instance.daemon.__testOnly_handleNewTopic({
+            sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+            message: {
+              message_id: messageId, chat_id: chatId, chat_type: 'group', message_type: 'text',
+              content: '{"text":"live opening"}', create_time: String(Date.now()),
+            },
+          }, {
+            larkAppId: appId, chatId, messageId, chatType: 'group',
+            scope: 'thread', anchor: messageId, replyRootId: messageId, ingressAdmission,
+            durablePrimaryDispatch: { attempt: 1, signal: new AbortController().signal },
+          });
+          return ingressAdmission;
+        },
+      };
+    }
+    const a = connect(modules);
+    await a.ingress.ready;
+    const b = connect(second);
+    await b.ingress.ready;
+    expect(a.ingress.status().kind).toBe('leader');
+    expect(b.ingress.status().kind).toBe('standby');
+    let aClosed = false;
+    return {
+      a, b, appId, chatId,
+      async added() { await a.group.membership(chatId, { id: 'added-1', at: 1, kind: 'added' }, 'ou_owner'); },
+      async takeOver(exit = true) {
+        if (exit && !aClosed) { await a.close(); aClosed = true; }
+        else if (!exit) a.ingress.terminate();
+        await vi.waitFor(() => expect(b.ingress.status().kind).toBe('leader'), { timeout: 3000 });
+      },
+      expireOldLeases() { clock += 61_000; },
+      async close() {
+        if (!aClosed) await a.close();
+        await b.close();
+      },
+    };
+  }
+
+  it('continues waiting on the other replica after the receiver exits', async () => {
+    const f = await replicas('takeover');
+    try {
+      await f.added();
+      mocks.listChatMessages.mockResolvedValueOnce([]);
+      await f.a.tick();
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      await f.takeOver();
+      await f.b.tick();
+      expect(mocks.forkWorker).toHaveBeenCalledOnce();
+      expect(mocks.sendMessage).toHaveBeenCalledOnce();
+      expect(await f.b.group.read(f.chatId)).toMatchObject({ phase: 'completed' });
+      expect(await f.b.store.listSessions({ limit: 10 })).toMatchObject({
+        records: [{ sessionKey: f.b.instance.types.sessionKey('om_join_seed', f.appId) }],
+      });
+    } finally { await f.close(); }
+  });
+
+  it('does not resume cancelled waiting after takeover or stale add replay', async () => {
+    const f = await replicas('cancelled');
+    try {
+      await f.added();
+      await f.a.group.membership(f.chatId, { id: 'gone-2', at: 2, kind: 'gone' });
+      await f.takeOver();
+      await f.b.group.membership(f.chatId, { id: 'added-1', at: 1, kind: 'added' }, 'ou_owner');
+      await f.b.group.membership(f.chatId, { id: 'another-stale-add', at: 1, kind: 'added' }, 'ou_owner');
+      await f.b.tick();
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      expect(mocks.historyPage).not.toHaveBeenCalled();
+      expect(await f.b.group.read(f.chatId)).toMatchObject({ phase: 'cancelled' });
+      expect(await f.b.group.indexedChats()).toEqual([]);
+    } finally { await f.close(); }
+  });
+
+  it('uses one opening when history on A races ordinary ingress on B', async () => {
+    const f = await replicas('ordinary_wins');
+    let release!: (rows: any[]) => void;
+    let entered!: () => void;
+    const history = new Promise<any[]>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    mocks.listChatMessages.mockImplementationOnce(async () => { entered(); return history; });
+    await f.added();
+    const scan = f.a.tick();
+    try {
+      await Promise.race([started, scan.then(() => { throw new Error('history did not start'); })]);
+      expect((await f.b.inbound()).admitted).toBe(true);
+      release([historyProbe]);
+      await scan;
+      expect(mocks.forkWorker).toHaveBeenCalledOnce();
+      expect(mocks.sendMessage).not.toHaveBeenCalled();
+      expect(await f.b.group.read(f.chatId)).toMatchObject({
+        phase: 'completed', origin: 'inbound',
+        sessionKey: f.b.instance.types.sessionKey(historyProbe.message_id, f.appId),
+      });
+    } finally { release([historyProbe]); await scan; await f.close(); }
+  });
+
+  it('retries the same ordinary Inbox input after a pre-admission failure on another replica', async () => {
+    const f = await replicas('ordinary_retry');
+    try {
+      await f.added();
+      mocks.downloadResources.mockRejectedValueOnce(new Error('injected pre-admission download failure'));
+      await expect(f.a.inbound()).rejects.toThrow('injected pre-admission download failure');
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      expect(await f.a.group.read(f.chatId)).toMatchObject({
+        phase: 'dispatching', origin: 'inbound', sourceMessageId: historyProbe.message_id,
+      });
+      await f.takeOver();
+      await f.b.tick();
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      expect(mocks.sendMessage).not.toHaveBeenCalled();
+      expect((await f.b.inbound()).admitted).toBe(true);
+      expect(mocks.forkWorker).toHaveBeenCalledOnce();
+      expect(mocks.sendMessage).not.toHaveBeenCalled();
+      expect(await f.b.group.read(f.chatId)).toMatchObject({
+        phase: 'completed', origin: 'inbound', sourceMessageId: historyProbe.message_id,
+      });
+      expect(await f.b.group.indexedChats()).toEqual([]);
+    } finally { await f.close(); }
+  });
+
+  it('resumes an expired prepared claim and reuses its seed before dispatch', async () => {
+    const f = await replicas('prepared_expired');
+    let release!: () => void;
+    let entered!: () => void;
+    const opening = new Promise<void>(resolve => { release = resolve; });
+    const beforeFork = new Promise<void>(resolve => { entered = resolve; });
+    mocks.getAvailableBots.mockImplementationOnce(async () => { entered(); await opening; return []; });
+    await f.added();
+    const interrupted = f.a.tick();
+    try {
+      await Promise.race([beforeFork, interrupted.then(() => { throw new Error('prepared claim missing'); })]);
+      expect(await f.a.group.read(f.chatId)).toMatchObject({ phase: 'prepared', seed: { messageId: 'om_join_seed' } });
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      expect((await f.b.inbound()).retryReason).toContain('chat lease');
+      f.expireOldLeases();
+      await f.takeOver(false);
+      await f.b.tick();
+      expect(await f.b.group.read(f.chatId)).toMatchObject({ phase: 'completed' });
+      expect(mocks.forkWorker).toHaveBeenCalledOnce();
+      expect(mocks.sendMessage).toHaveBeenCalledOnce();
+      release();
+      await interrupted;
+      expect(mocks.forkWorker).toHaveBeenCalledOnce();
+      expect((await f.b.inbound()).admitted).toBe(false);
+    } finally { release(); await interrupted; await f.close(); }
+  });
+
+  it('does not replay when the first worker was accepted but shared receipt failed', async () => {
+    const f = await replicas('receipt_failure');
+    const persist = f.a.store.writeAuxiliaryState.bind(f.a.store);
+    vi.spyOn(f.a.store, 'writeAuxiliaryState').mockImplementation(async write => {
+      if (write.value && typeof write.value === 'object' && !Array.isArray(write.value)
+        && write.value.phase === 'completed') throw new Error('injected lost receipt');
+      return persist(write);
+    });
+    try {
+      await f.added();
+      await f.a.tick();
+      expect(mocks.forkWorker).toHaveBeenCalledOnce();
+      expect(await f.a.group.read(f.chatId)).toMatchObject({ phase: 'dispatching' });
+      const original = await f.a.group.read(f.chatId);
+      await f.takeOver();
+      await f.b.tick();
+      expect((await f.b.inbound()).admitted).toBe(false);
+      expect(await f.b.group.read(f.chatId)).toMatchObject({
+        phase: 'completed', sessionKey: original?.sessionKey, sessionId: original?.sessionId,
+      });
+      expect(mocks.forkWorker).toHaveBeenCalledOnce();
+      expect(mocks.sendMessage).toHaveBeenCalledOnce();
+      expect((await f.b.store.listSessions({ limit: 10 })).records).toHaveLength(1);
+    } finally { await f.close(); }
+  });
+
+  it('keeps an unconfirmed opening fenced when the post-fork canonical checkpoint fails', async () => {
+    const f = await replicas('unknown_after_fork');
+    const persist = f.a.store.writeSession.bind(f.a.store);
+    vi.spyOn(f.a.store, 'writeSession').mockImplementation(async write => {
+      const projection = write.value as { session?: { groupJoinStart?: { admitted?: boolean } } };
+      if (projection.session?.groupJoinStart?.admitted) throw new Error('injected canonical receipt loss');
+      return persist(write);
+    });
+    try {
+      await f.added();
+      await f.a.tick();
+      const original = await f.a.group.read(f.chatId);
+      expect(original).toMatchObject({ phase: 'dispatching', sessionId: expect.any(String) });
+      expect(mocks.forkWorker).toHaveBeenCalledOnce();
+      await f.takeOver();
+      await f.b.tick();
+      expect(await f.b.group.read(f.chatId)).toMatchObject({
+        phase: 'unconfirmed', sessionKey: original?.sessionKey, sessionId: original?.sessionId,
+      });
+      expect((await f.b.inbound()).admitted).toBe(false);
+      expect(mocks.forkWorker).toHaveBeenCalledOnce();
+      expect(mocks.sendMessage).toHaveBeenCalledOnce();
+      expect((await f.b.store.listSessions({ limit: 10 })).records).toHaveLength(1);
+    } finally { await f.close(); }
   });
 });
 
@@ -2008,8 +2593,7 @@ describe('handleBotAdded — 非 shared 首轮 turn 身份与 provenance', () =>
     // 数据库瞬态失败），会话已发布到 activeSessions 且 groupJoinAnchorByChat 已
     // 登记。修复前 finally 只 settle barrier/释放 in-flight 锁，留下 active 但
     // worker-null 的会话，后续 bot.added 被无限去重，自动开工无法重试。
-    const { daemon, registry, types } = modules;
-    const sessionStore = await import('../src/services/session-store.js');
+    const { daemon, registry, types, sessionStore } = modules;
     const appId = 'app_join_provenance_persist_failure';
     const chatId = 'oc_join_provenance_persist_failure';
     const key = types.sessionKey(chatId, appId);
@@ -2056,12 +2640,17 @@ describe('handleBotAdded — 非 shared 首轮 turn 身份与 provenance', () =>
 });
 
 // Use the real join, talk gate, delivery envelope and durable interruption driver.
+let collaborativeFixtureNumber = 0;
 async function collaborativeSession() {
   const { daemon, registry, types } = modules;
-  const appId = 'app_collaborative';
-  const chatId = 'oc_collaborative';
+  const fixtureNumber = ++collaborativeFixtureNumber;
+  const appId = `app_collaborative_${fixtureNumber}`;
+  const chatId = `oc_collaborative_${fixtureNumber}`;
   const workingDir = tempDir('collaborative-repo');
-  mocks.forkWorker.mockImplementation((ds: any) => { ds.worker = { killed: false, send: vi.fn() }; });
+  mocks.forkWorker.mockImplementation((ds: any) => {
+    ds.worker = { killed: false, send: vi.fn() };
+    return true;
+  });
   registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId: 'codex',
     allowedUsers: ['ou_owner', 'ou_other'], autoStartOnGroupJoin: true,
     autoStartOnGroupJoinPrompt: 'Investigate the shared incident',

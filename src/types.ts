@@ -603,6 +603,15 @@ export interface Session {
   messageListenerAutoClose?: boolean;
   /** Frozen origin of an isolated silent listener task; never a human reply route. */
   messageListenerRun?: import('./core/message-listener-silence.js').SilentMessageListenerRun;
+  /** Durable receipt binding one pending join (and its history source) to this session. */
+  groupJoinStart?: {
+    requestId: string;
+    sourceMessageId?: string;
+    seedMessageId?: string;
+    /** A missing phase on old rows gives no proof that dispatch never began. */
+    dispatchState?: 'prepared' | 'dispatching';
+    admitted?: true;
+  };
   /** Internal target-side owner for an idempotent dispatch-launch session. */
   dispatchLaunchId?: string;
   /** Immutable model/effort selected by the public topic dispatch seam. */

@@ -19088,6 +19088,11 @@ export function forkWorker(
     opts.onAdmission?.('rejected');
     return false;
   }
+  // A scheduler or Dashboard can start a reserved join while bootstrap waits.
+  // Persist the same boundary before even a deferred spawn can take effect.
+  if (ds.session.groupJoinStart?.dispatchState === 'prepared') {
+    sessionStore.markGroupJoinDispatchStarted(ds.session);
+  }
   // Preserve the original first external fork boundary before asynchronous DNS
   // freezing. Device activation must be able to defer a spawn without reading
   // live Bot/plugin configuration or starting any resolver work. The prepared

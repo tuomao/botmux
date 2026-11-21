@@ -15,6 +15,7 @@ import {
   createDurableSessionFacade,
   type DurableSessionFacadeStore,
 } from '../src/services/durable-session-facade.js';
+import { durableGroupJoinAdmissionIdentity } from '../src/services/durable-lark-admission.js';
 import type { DurableLarkMessageClaim } from '../src/services/durable-inbox-shadow.js';
 import type { DurableLarkSessionControlClaim } from '../src/services/durable-lark-session-control.js';
 import type { EffortTaskConfirmation } from '../src/services/codex-effort-task-state.js';
@@ -70,6 +71,31 @@ function message(messageId: string): DurableLarkMessageClaim {
     data: { message: { message_id: messageId } },
   };
 }
+
+it('records a history-only join on its actual canonical route without impersonating a WS event', async () => {
+  const { store, records } = fakeStore();
+  const facade = createDurableSessionFacade({ store, ownerId: 'group-join' });
+  try {
+    const joined = session({
+      groupJoinStart: { requestId: 'pending-1', sourceMessageId: 'om_alarm', admitted: true },
+    });
+    const identity = durableGroupJoinAdmissionIdentity('cli_test', 'oc_chat', 'om_root');
+    expect((await admitDurableLarkSession({ facade, session: joined, message: identity })).kind).toBe('committed');
+    const [canonicalKey, row] = [...records.entries()][0]!;
+    expect(canonicalKey).toBe('om_root::cli_test');
+    const parsed = parseDurablePrimarySessionRecord(row);
+    expect(parsed.session.groupJoinStart?.sourceMessageId).toBe('om_alarm');
+    expect(parsed.admission).toMatchObject({
+      eventId: 'botmux.lark.group_join:cli_test:om_root',
+      messageId: 'om_root',
+    });
+    expect((await admitDurableLarkSession({ facade, session: joined, message: message('om_next') })).kind).toBe('committed');
+    expect(parseDurablePrimarySessionRecord(records.get(canonicalKey)!).admissions.map(item => item.messageId))
+      .toEqual(['om_root', 'om_next']);
+  } finally {
+    await facade.stop();
+  }
+});
 
 function effortConfirmation(messageId: string): EffortTaskConfirmation {
   return {

@@ -143,8 +143,9 @@ import { SESSION_STORE_PROTOCOL } from './utils/daemon-version-display.js';
 import { readSupervisorProcessStartIdentity } from './core/process-start-identity.js';
 import { statSync } from 'node:fs';
 import { deliverWelcomeMessageOnce, planStartupWelcomeMessages } from './services/welcome-message.js';
-import { addReaction, deleteMessage, getChatContext, getChatMode, getChatModeStrict, getChatNameAndMode, getMessageChatId, getMessageDetail, lookupMessageChatId, findCurrentChatUserMembers, firstDispatchReply, listChatMemberOpenIds, listChatMessages, listThreadMessages, MessageUpdateExpiredError, MessageWithdrawnError, patchCardStreamElement, replyMessage, resolveAllowedUsersWithMap, resolveCurrentChatBotOpenIdsByLarkAppIds, resolveTargetAppOpenId, sendMessage, sendUserMessage, updateCardStreamElementContent, updateMessage, type EntryResolveStatus } from './im/lark/client.js';
-import { GROUP_JOIN_ANCHOR_SCAN_LIMIT, pickGroupJoinAnchorMessageId, resolveGroupJoinPrompt, waitForAllowedUserInChat } from './core/auto-start.js';
+import { addReaction, deleteMessage, getChatContext, getChatMode, getChatModeStrict, getChatNameAndMode, getMessageChatId, getMessageDetail, lookupMessageChatId, findCurrentChatUserMembers, firstDispatchReply, listChatMemberOpenIds, listChatMessages, listChatMessagesUntil, listThreadMessages, MessageUpdateExpiredError, MessageWithdrawnError, patchCardStreamElement, replyMessage, resolveAllowedUsersWithMap, resolveCurrentChatBotOpenIdsByLarkAppIds, resolveTargetAppOpenId, sendMessage, sendUserMessage, updateCardStreamElementContent, updateMessage, type EntryResolveStatus } from './im/lark/client.js';
+import { isPreparedGroupJoinSession, pickGroupJoinSourceMessage, resolveGroupJoinPrompt, waitForAllowedUserInChat, type GroupJoinSourceMessage } from './core/auto-start.js';
+import { createPendingGroupJoinStore, type PendingGroupJoin } from './core/group-join-pending.js';
 import {
   loadBotConfigAtIndex,
   loadBotConfigs,
@@ -209,8 +210,12 @@ import {
   durableLarkOutboxMessage, durableReplyFileContent,
   type DurableLarkOutboxTarget,
 } from './services/durable-lark-outbox.js';
+import { durableGroupJoinAdmissionIdentity, type DurableLarkAdmissionIdentity } from './services/durable-lark-admission.js';
+import { createDurableGroupJoinCoordinator, isDurableGroupJoinWaiting, type DurableGroupJoinCoordinator,
+  type DurableGroupJoinTransaction } from './services/durable-group-join.js';
 import { enqueueDurableLarkFinalOutput } from './services/durable-lark-final-output.js';
 import {
+  admitDurableLarkSession,
   canonicalPrimarySession,
   claimDurableLarkActiveSession,
   listValidDurablePrimarySessions,
@@ -674,6 +679,7 @@ import {
   buildReforkCliInput,
   getAvailableBots,
   restoreActiveSessions,
+  closePreparedGroupJoinSession,
   executeScheduledTask,
   deliverOwnerBatchTurn,
   deliverWorkflowNodeTurn,
@@ -27794,20 +27800,22 @@ async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
   }
 
   ctx.ingressAdmission ??= { admitted: false };
-  if (getBot(ctx.larkAppId).config.codexInstancePool) {
-    const deliveryKey = `\u0000thread-delivery:${ctx.larkAppId}:${ctx.scope}:${ctx.anchor}`;
-    return withActiveSessionKeyLock(activeSessions, deliveryKey, () => withBotTurnAdmission(ctx.larkAppId, () => {
-      // Dispatcher classification preceded this FIFO. Recheck before any
-      // createSession (and hence before drawing an instance), not after it.
-      return activeSessions.has(sessionKey(ctx.anchor, ctx.larkAppId))
-        ? handleThreadReplyAdmitted(data, ctx)
-        : handleNewTopicAdmitted(data, ctx);
-    })).catch(err => notifyOrdinaryIngressFailure(ctx, err));
-  }
-  return withBotTurnAdmission(
-    ctx.larkAppId,
-    () => handleNewTopicAdmitted(data, ctx),
-  ).catch(err => notifyOrdinaryIngressFailure(ctx, err));
+  return withGroupJoinIngress(ctx, async () => {
+    if (getBot(ctx.larkAppId).config.codexInstancePool) {
+      const deliveryKey = `\u0000thread-delivery:${ctx.larkAppId}:${ctx.scope}:${ctx.anchor}`;
+      return withActiveSessionKeyLock(activeSessions, deliveryKey, () => withBotTurnAdmission(ctx.larkAppId, () => {
+        // Dispatcher classification preceded this FIFO. Recheck before any
+        // createSession (and hence before drawing an instance), not after it.
+        return activeSessions.has(sessionKey(ctx.anchor, ctx.larkAppId))
+          ? handleThreadReplyAdmitted(data, ctx)
+          : handleNewTopicAdmitted(data, ctx);
+      }));
+    }
+    return withBotTurnAdmission(
+      ctx.larkAppId,
+      () => handleNewTopicAdmitted(data, ctx),
+    );
+  }).catch(err => notifyOrdinaryIngressFailure(ctx, err));
 }
 
 /**
@@ -29409,24 +29417,313 @@ async function warnGroupJoinScopeOnce(larkAppId: string, detail: string): Promis
   }
 }
 
-/**
- * 场景① latest-message anchor lookup: the thread root of the newest usable
- * message in the chat, or undefined (none / API error) so the caller falls back
- * to reply-mode routing. Never throws.
- */
-async function resolveLatestMessageJoinAnchor(larkAppId: string, chatId: string): Promise<string | undefined> {
+const GROUP_JOIN_HISTORY_POLL_MS = 5_000;
+const pendingGroupJoinScans = new Set<string>();
+const sharedGroupJoinScans = new Set<string>();
+const durableGroupJoinFacades = new Map<string, DurableSessionFacade>();
+const durableGroupJoins = new Map<string, DurableGroupJoinCoordinator & { isHistoryLeader(): boolean }>();
+const cancelledGroupJoinRequests = new Map<string, string>();
+const groupJoinStore = (appId: string) => createPendingGroupJoinStore(config.session.dataDir, appId);
+
+function groupJoinEnabled(appId: string, chatId: string): boolean {
+  const cfg = getBot(appId).config;
+  return cfg.autoStartOnGroupJoin === true && !cfg.autoStartExcludedChats?.includes(chatId);
+}
+
+function finishPendingGroupJoin(appId: string, request: PendingGroupJoin): void {
   try {
-    const messages = await listChatMessages(larkAppId, chatId, GROUP_JOIN_ANCHOR_SCAN_LIMIT);
-    const anchor = pickGroupJoinAnchorMessageId(messages, larkAppId, getBotOpenId(larkAppId));
-    if (anchor) {
-      logger.info(`[auto-start:入群] ${chatId.substring(0, 12)} 锚定最新消息 ${anchor.substring(0, 12)} 开话题会话`);
-    } else {
-      logger.info(`[auto-start:入群] ${chatId.substring(0, 12)} 无可锚定的已有消息，回退 reply mode 路由`);
+    groupJoinStore(appId).remove(request);
+  } catch (error) {
+    logger.warn(`[auto-start:入群] failed to clear pending request for ${request.chatId}: ${error}`);
+  }
+}
+
+function persistPendingGroupJoinCancellation(appId: string, request: PendingGroupJoin): void {
+  const key = groupJoinAdmissionKey(appId, request.chatId);
+  try {
+    groupJoinStore(appId).cancel(request);
+    if (cancelledGroupJoinRequests.get(key) === request.id) cancelledGroupJoinRequests.delete(key);
+  } catch (error) {
+    // Keep blocking this generation in the current daemon and retry on the next poll.
+    cancelledGroupJoinRequests.set(key, request.id);
+    logger.warn(`[auto-start:入群] failed to persist cancellation for ${request.chatId}: ${error}`);
+  }
+}
+
+function cancelPendingGroupJoin(appId: string, chatId: string): void {
+  const request = groupJoinStore(appId).read(chatId);
+  if (request) persistPendingGroupJoinCancellation(appId, request);
+}
+
+function pendingGroupJoinIsCurrent(appId: string, request: PendingGroupJoin): boolean {
+  if (groupJoinStore(appId).read(request.chatId)?.id !== request.id) return false;
+  const key = groupJoinAdmissionKey(appId, request.chatId);
+  if (cancelledGroupJoinRequests.get(key) !== request.id && groupJoinEnabled(appId, request.chatId)) return true;
+  persistPendingGroupJoinCancellation(appId, request);
+  return false;
+}
+
+function groupJoinAdmissionKey(appId: string, chatId: string): string {
+  return `\u0000group-join:${appId}:${chatId}`;
+}
+
+/** Hold the shared chat lane across registration, then hand ownership to
+ * the ordinary per-session bootstrap barrier. Provider calls before the
+ * reservation (including a new-topic seed) must not block normal ingress. */
+function acquireGroupJoinAdmission(appId: string, chatId: string): Promise<() => void> {
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  return new Promise((resolve, reject) => {
+    void withActiveSessionKeyLock(activeSessions, groupJoinAdmissionKey(appId, chatId), () => {
+      resolve(release);
+      return hold;
+    }).catch(reject);
+  });
+}
+
+function groupJoinChatSessions(appId: string, chatId: string): Session[] {
+  return sessionStore.listSessionsStrict().filter(
+    session => session.larkAppId === appId && session.chatId === chatId,
+  );
+}
+
+function isUnrestoredGroupJoinSession(appId: string, session: Session): boolean {
+  return isPreparedGroupJoinSession(session)
+    && activeSessions.get(sessionKey(storedSessionAnchorId(session), appId))?.session.sessionId !== session.sessionId;
+}
+
+function pendingGroupJoinHasSession(appId: string, request: PendingGroupJoin): boolean {
+  let hasOwner = false;
+  for (const session of groupJoinChatSessions(appId, request.chatId)) {
+    if (session.status === 'active' && isUnrestoredGroupJoinSession(appId, session)) {
+      // Startup excludes prepared rows from routing. If its close failed,
+      // commit it before allowing a replacement for this chat.
+      closePreparedGroupJoinSession(session);
+      continue;
     }
-    return anchor;
-  } catch (err: any) {
-    logger.warn(`[auto-start:入群] ${chatId.substring(0, 12)} 拉取最新消息失败，回退 reply mode 路由：${err?.message ?? err}`);
-    return undefined;
+    hasOwner ||= session.status === 'active'
+      || (session.groupJoinStart?.requestId === request.id && session.groupJoinStart.admitted === true);
+  }
+  return hasOwner;
+}
+
+async function withGroupJoinIngress(ctx: RoutingContext, action: () => Promise<void>): Promise<void> {
+  if (ctx.chatType !== 'group' || ctx.crossChatThreadFollowUp || ctx.cascadeBodyReentry
+    || ctx.completionProposalContinuation) return action();
+  const { larkAppId, chatId } = ctx;
+  const shared = durableGroupJoins.get(larkAppId);
+  if (shared) {
+    if (!groupJoinEnabled(larkAppId, chatId) && !await shared.read(chatId)) return action();
+    const ran = await shared.withChat(chatId, async tx => {
+      const prior = tx.state;
+      if (prior?.origin === 'history'
+        && (prior.phase === 'dispatching' || prior.phase === 'unconfirmed' || prior.phase === 'completed')
+        && prior.sourceMessageId === ctx.messageId) return;
+      const retryingInbound = prior?.origin === 'inbound' && prior.sourceMessageId === ctx.messageId
+        && (prior.phase === 'dispatching' || prior.phase === 'unconfirmed');
+      if (prior?.seed && prior.phase === 'prepared') {
+        retryDurablePrimaryIngress(ctx, 'waiting for the prepared group join');
+        return;
+      }
+      if (!retryingInbound && prior && !isDurableGroupJoinWaiting(prior) && prior.phase !== 'idle') {
+        await action();
+        return;
+      }
+      const plan = {
+        ...prior, version: 1 as const, phase: 'dispatching' as const, origin: 'inbound' as const,
+        source: undefined, sourceMessageId: ctx.messageId,
+        sessionKey: sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, larkAppId),
+      };
+      // Fence the history scan while the canonical Inbox owns this input.
+      // Its redelivery must still pass through ordinary admission and its
+      // existing input-commit checks, including after a failed first attempt.
+      await tx.save(plan);
+      await tx.prove();
+      if (ctx.durablePrimaryDispatch?.signal.aborted) throw new Error('group join Inbox claim lost');
+      await action();
+      if (ctx.ingressAdmission?.admitted) {
+        const actualKey = sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, larkAppId);
+        try {
+          await tx.save({ ...plan, phase: 'completed', sessionKey: actualKey });
+          if (prior?.request) await shared.clearIndex(chatId);
+        } catch (error) {
+          // Ambiguous is already fenced. Let the accepted Inbox turn continue
+          // to commit its canonical Session and post-admission outputs.
+          logger.warn(`[auto-start:入群] could not record first ordinary admission for ${chatId}: ${error}`);
+        }
+      } else if (ctx.ingressAdmission?.retryReason) {
+        // The Inbox will retry. Keep history fenced until it knows the outcome.
+        return;
+      } else if (retryingInbound) {
+        if (prior.request) await shared.indexWaiting(chatId);
+        await tx.save({
+          version: 1,
+          phase: prior.request ? 'waiting' : 'idle',
+          request: prior.request,
+          membership: prior.membership,
+          lastJoinEventId: prior.lastJoinEventId,
+        });
+      } else {
+        await tx.save(prior ?? { version: 1, phase: 'idle' });
+      }
+    });
+    if (!ran && !retryDurablePrimaryIngress(ctx, 'waiting for the durable group join chat lease')) {
+      throw new Error('durable group join chat lease occupied');
+    }
+    return;
+  }
+  const store = groupJoinStore(larkAppId);
+  const ownsSource = (session: Session) => session.larkAppId === larkAppId && session.chatId === chatId
+    && session.groupJoinStart?.sourceMessageId === ctx.messageId
+    && (session.groupJoinStart.admitted || (session.status === 'active' && !isUnrestoredGroupJoinSession(larkAppId, session)));
+  if (!groupJoinEnabled(larkAppId, chatId) && !store.read(chatId)) {
+    if ([...activeSessions.values()].some(ds => ownsSource(ds.session))) return;
+    return action();
+  }
+  await withActiveSessionKeyLock(activeSessions, groupJoinAdmissionKey(larkAppId, chatId), async () => {
+    // The history source can differ from the actual route (e.g. a bot-authored
+    // new-topic seed). Wait on the real route's bootstrap. If accepted, settle
+    // the duplicate as ignored, without claiming a canonical inbound turn.
+    const sourceSession = groupJoinChatSessions(larkAppId, chatId).find(ownsSource);
+    if (sourceSession) {
+      await waitForAutoStartJoinReady(larkAppId, storedSessionAnchorId(sourceSession));
+      if (groupJoinChatSessions(larkAppId, chatId).some(ownsSource)) return;
+    }
+    const request = store.read(chatId);
+    try {
+      await action();
+    } finally {
+      if (request && ctx.ingressAdmission?.admitted && store.read(chatId)?.id === request.id) {
+        const owner = activeSessions.get(sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, larkAppId))?.session;
+        if (owner && (!owner.groupJoinStart
+          || (owner.groupJoinStart.requestId === request.id && !owner.groupJoinStart.admitted))) {
+          owner.groupJoinStart = { requestId: request.id, admitted: true };
+          try {
+            sessionStore.updateSession(owner);
+          } catch (error) {
+            logger.warn(`[auto-start:入群] failed to persist live admission for ${chatId}: ${error}`);
+          }
+        }
+        finishPendingGroupJoin(larkAppId, request);
+      }
+    }
+  });
+}
+
+async function tryPendingGroupJoin(larkAppId: string, request: PendingGroupJoin): Promise<void> {
+  const { chatId, operatorOpenId } = request;
+  const key = groupJoinAdmissionKey(larkAppId, chatId);
+  // Observe config cancellation even while a previous provider call is still
+  // pending. Re-enabling the switch must not resurrect that generation.
+  if (!pendingGroupJoinIsCurrent(larkAppId, request) || pendingGroupJoinScans.has(key)) return;
+  pendingGroupJoinScans.add(key);
+  try {
+    const mayStart = (): boolean => {
+      if (!pendingGroupJoinIsCurrent(larkAppId, request)) return false;
+      if (!pendingGroupJoinHasSession(larkAppId, request)) return true;
+      finishPendingGroupJoin(larkAppId, request);
+      return false;
+    };
+    if (!await withActiveSessionKeyLock(activeSessions, key, mayStart)) return;
+    // A successful inbound can take the same chat lane while history is in
+    // flight, even if its route uses a different anchor.
+    const selfOpenId = getBotOpenId(larkAppId);
+    let source: GroupJoinSourceMessage | undefined;
+    await listChatMessagesUntil(larkAppId, chatId, {
+      stopAfter(message) {
+        source = pickGroupJoinSourceMessage([message], larkAppId, selfOpenId);
+        return source !== undefined;
+      },
+    });
+    if (!source) return;
+    if (pendingGroupJoinIsCurrent(larkAppId, request)) {
+      await startGroupJoinSession(chatId, operatorOpenId, larkAppId, undefined, { request, source });
+    }
+  } catch (error) {
+    logger.warn(`[auto-start:入群] deferred attempt for ${chatId} will retry: ${error}`);
+  } finally {
+    pendingGroupJoinScans.delete(key);
+  }
+}
+
+async function pollPendingGroupJoins(larkAppId: string): Promise<void> {
+  const shared = durableGroupJoins.get(larkAppId);
+  if (shared) {
+    if (!shared.isHistoryLeader() || sharedGroupJoinScans.has(larkAppId)) return;
+    sharedGroupJoinScans.add(larkAppId);
+    try {
+      await pollSharedGroupJoins(larkAppId, shared);
+    } finally {
+      sharedGroupJoinScans.delete(larkAppId);
+    }
+    return;
+  }
+  for (const request of groupJoinStore(larkAppId).list()) {
+    await withBotTurnAdmission(larkAppId, () => tryPendingGroupJoin(larkAppId, request));
+  }
+}
+
+async function pollSharedGroupJoins(
+  larkAppId: string, shared: DurableGroupJoinCoordinator & { isHistoryLeader(): boolean },
+): Promise<void> {
+  for (const chatId of await shared.indexedChats()) {
+    if (!shared.isHistoryLeader()) return;
+    try {
+      const observed = await shared.read(chatId);
+      let source = observed?.source;
+      if (isDurableGroupJoinWaiting(observed) && groupJoinEnabled(larkAppId, chatId) && !source) {
+        const selfOpenId = getBotOpenId(larkAppId);
+        await listChatMessagesUntil(larkAppId, chatId, {
+          stopAfter(message) {
+            source = pickGroupJoinSourceMessage([message], larkAppId, selfOpenId);
+            return source !== undefined;
+          },
+        });
+        if (!source) continue;
+      }
+      await shared.withChat(chatId, async tx => {
+        if (!shared.isHistoryLeader()) return;
+        const current = tx.state;
+        if (current?.phase === 'dispatching') {
+          if (current.origin === 'inbound') return; // Only the Inbox should retry the original input.
+          // A new lease proves exclusivity only. Reconcile against the same
+          // canonical Session or keep the opening fenced as outcome unknown.
+          const phase = await shared.hasCanonicalOpening(chatId, current) ? 'completed' : 'unconfirmed';
+          await tx.save({ ...current, phase, source: undefined });
+          await shared.clearIndex(chatId);
+          return;
+        }
+        if (!isDurableGroupJoinWaiting(current)) {
+          await shared.clearIndex(chatId);
+          return;
+        }
+        if (!groupJoinEnabled(larkAppId, chatId)) {
+          await tx.save({
+            version: 1, phase: 'cancelled', membership: current.membership,
+            lastJoinEventId: current.lastJoinEventId,
+          });
+          await shared.clearIndex(chatId);
+          return;
+        }
+        if (!source || !isDurableGroupJoinWaiting(observed) || current.request.id !== observed.request.id) return;
+        if (pendingGroupJoinHasSession(larkAppId, current.request)) {
+          await tx.save({ ...current, phase: 'completed', source: undefined, sourceMessageId: undefined });
+          await shared.clearIndex(chatId);
+          return;
+        }
+        const selected = current.source ?? source;
+        await tx.save({
+          ...current, phase: 'prepared', origin: 'history', source: selected, sourceMessageId: selected.messageId,
+        });
+        await withBotTurnAdmission(larkAppId, () => startGroupJoinSession(
+          chatId, current.request.operatorOpenId, larkAppId, undefined,
+          { request: current.request, source: selected, shared: tx },
+        ));
+        if (!isDurableGroupJoinWaiting(tx.state)) await shared.clearIndex(chatId);
+      });
+    } catch (error) {
+      logger.warn(`[auto-start:入群] durable attempt for ${chatId} will retry: ${error}`);
+    }
   }
 }
 
@@ -29464,6 +29761,14 @@ async function handleBotAdded(
     forcePrompt?: string;
   },
 ): Promise<void> {
+  const botCfg = getBot(larkAppId).config;
+  const forced = typeof opts?.forcePrompt === 'string';
+  const rememberedKey = groupJoinAnchorByChat.get(`${larkAppId}:${chatId}`);
+  const shared = durableGroupJoins.has(larkAppId);
+  const request = !forced && !shared && groupJoinEnabled(larkAppId, chatId)
+    && !(rememberedKey && activeSessions.has(rememberedKey))
+    ? groupJoinStore(larkAppId).enqueue(chatId, operatorOpenId)
+    : undefined;
   try {
     const projectConfig = await addProjectWorkerIfNeeded(config.session.dataDir, chatId, larkAppId);
     if (projectConfig) {
@@ -29476,9 +29781,6 @@ async function handleBotAdded(
     );
   }
 
-  const bot = getBot(larkAppId);
-  const botCfg = bot.config;
-  const forced = typeof opts?.forcePrompt === 'string';
   // 个人助理模式：把 bot 拉进群的人就是这个群的 owner。放在自动开工的所有前置判断之前——
   // 归属与「要不要自动开工」无关，autoStartOnGroupJoin 默认关、群里没管理员都不该让群
   // 变成「未认领」。bot/app 操作者不记（同下面 operatorIsBot 的判据）。
@@ -29498,12 +29800,35 @@ async function handleBotAdded(
       }
     }
   }
-  if (!forced && botCfg.autoStartExcludedChats?.includes(chatId)) return;
-  if (!forced && botCfg.autoStartOnGroupJoin !== true) {
-    logger.debug(`[auto-start:入群] ${chatId.substring(0, 12)} 开关未开，忽略`);
-    return;
-  }
+  if (request) await tryPendingGroupJoin(larkAppId, request);
+  else if (forced) await startGroupJoinSession(chatId, operatorOpenId, larkAppId, opts?.forcePrompt);
+  else if (!shared && !groupJoinEnabled(larkAppId, chatId)) cancelPendingGroupJoin(larkAppId, chatId);
+}
 
+async function startGroupJoinSession(
+  chatId: string,
+  operatorOpenId: string | undefined,
+  larkAppId: string,
+  forcePrompt: string | undefined,
+  pending?: { request: PendingGroupJoin; source: GroupJoinSourceMessage; shared?: DurableGroupJoinTransaction },
+): Promise<void> {
+  const bot = getBot(larkAppId);
+  const botCfg = bot.config;
+  const forced = forcePrompt !== undefined;
+  const shared = pending?.shared;
+  const current = () => {
+    if (!pending) return true;
+    if (!shared) return pendingGroupJoinIsCurrent(larkAppId, pending.request);
+    shared.assertCurrent();
+    return groupJoinEnabled(larkAppId, chatId) && shared.state?.request?.id === pending.request.id;
+  };
+  const decline = async () => {
+    if (shared?.state) {
+      await shared.save({ ...shared.state, phase: 'completed', source: undefined, sourceMessageId: undefined });
+    } else if (pending) {
+      finishPendingGroupJoin(larkAppId, pending.request);
+    }
+  };
   const lockKey = `${larkAppId}:join:${chatId}`;
   const chatLiveKey = `${larkAppId}:${chatId}`;
   // Dedup: in-flight (concurrent events) OR a still-live join session already
@@ -29518,6 +29843,39 @@ async function handleBotAdded(
   if (priorAnchorKey) groupJoinAnchorByChat.delete(chatLiveKey); // stale entry, will re-register below
   autoStartJoinInFlight.add(lockKey);
   let joinReady: AutoStartJoinReadyBarrier | undefined;
+  let rollbackDeferredJoin: (() => Promise<void>) | undefined;
+  let releaseAdmission: (() => void) | undefined;
+  let threadSeedId: string | undefined;
+  let admitted = false;
+  let workerDispatchInProgress = false;
+  let workerRejected = false;
+  let recordSharedCompletion: (() => Promise<void>) | undefined;
+  const withdrawSeed = (messageId: string): void => {
+    if (shared) return;
+    void deleteMessage(larkAppId, messageId).catch(error => {
+      logger.warn(`[auto-start:入群] could not withdraw seed ${messageId}: ${error}`);
+    });
+  };
+  const sendJoinSeed = async (text: string): Promise<string> => {
+    if (!shared?.state) return sendMessage(larkAppId, chatId, text, 'text');
+    let seed = shared.state.seed;
+    if (seed?.messageId) return seed.messageId;
+    if (!seed) {
+      seed = { uuid: randomUUID(), content: text, firstWriteAt: Date.now() };
+      await shared.save({ ...shared.state, seed });
+    }
+    if (Math.abs(Date.now() - seed.firstWriteAt) >= 55 * 60_000) {
+      // The original send could have succeeded, but no work was dispatched.
+      // Retire this automatic attempt and leave ordinary ingress available.
+      await shared.save({ ...shared.state, phase: 'completed', source: undefined, sourceMessageId: undefined });
+      throw new Error('durable group join seed dedupe window expired with unknown result');
+    }
+    const messageId = await sendMessage(larkAppId, chatId, seed.content, 'text', seed.uuid, undefined, {
+      beforeWrite: () => shared.prove(),
+    });
+    await shared.save({ ...shared.state, seed: { ...seed, messageId } });
+    return messageId;
+  };
   try {
     // D7 gate: an allowedUser must be a member of the chat. Alarm/oncall
     // platforms (e.g. Nexus) create the chat, add bots first and the human
@@ -29538,7 +29896,9 @@ async function handleBotAdded(
       await warnGroupJoinScopeOnce(larkAppId, String(err?.message ?? err));
       return;
     }
+    if (!current()) return;
     if (!hasAllowedUser) {
+      await decline();
       logger.info(`[auto-start:入群] ${chatId.substring(0, 12)} 群内无 allowedUser 成员，忽略`);
       return;
     }
@@ -29551,6 +29911,7 @@ async function handleBotAdded(
     // oc_-id-as-reply-target bug (R1)。
     const chatContext = await getChatContext(larkAppId, chatId);
     const mode = chatContext.mode === 'unknown' ? 'group' : chatContext.mode;
+    if (!current()) return;
     if (chatContext.mode === 'unknown') {
       logger.warn(`[auto-start:入群] ${chatId.substring(0, 12)} 群模式未知，按普通群路由`);
     }
@@ -29588,12 +29949,14 @@ async function handleBotAdded(
         // This call consumes only sync adjudicators so observers run exactly once.
         emitObservers: false,
       });
+      if (!current()) return;
       if (!groupJoinGate.allowed
         || (botCfg.autoStartOnGroupJoinGateRequired === true && groupJoinGate.matched !== true)) {
         logger.info(
           `[auto-start:入群] ${chatId.substring(0, 12)} 同步 gate 未放行，静默跳过`
           + `${groupJoinGate.reason ? ` (${groupJoinGate.reason})` : ''}`,
         );
+        await decline();
         return;
       }
       groupJoinGateMatched = groupJoinGate.matched === true;
@@ -29634,8 +29997,11 @@ async function handleBotAdded(
       }
     }
 
-    const promptBody = opts?.forcePrompt ?? resolveGroupJoinPrompt(botCfg.autoStartOnGroupJoinPrompt, localeForBot(larkAppId));
-    const title = ((opts?.forcePrompt ?? botCfg.autoStartOnGroupJoinPrompt?.trim())
+    if (!current()) return;
+    const basePrompt = forcePrompt ?? resolveGroupJoinPrompt(botCfg.autoStartOnGroupJoinPrompt, localeForBot(larkAppId));
+    const history = pending && JSON.stringify(pending.source).replace(/[<>]/g, char => char === '<' ? '\\u003c' : '\\u003e');
+    const promptBody = history ? `${basePrompt}\n\n[Group history · context only; inspect the original message if needed]\n${history}` : basePrompt;
+    const title = ((forcePrompt ?? botCfg.autoStartOnGroupJoinPrompt?.trim())
       || tr('daemon.auto_start_join_title', undefined, localeForBot(larkAppId))).substring(0, 50);
     // 入群 seed 消息文案：bot 配置了 autoStartOnGroupJoinSeed 用之，否则回退内置 i18n。
     const joinSeedText = botCfg.autoStartOnGroupJoinSeed?.trim()
@@ -29654,17 +30020,16 @@ async function handleBotAdded(
     const opensOwnTopic = externalEventOpensOwnTopic(mode, regularGroupMode);
     let scope: 'thread' | 'chat';
     let anchor: string;
-    // 普通群 autoStartOnGroupJoinAnchor='latest-message'：不发 seed，直接以群里最新
-    // 一条已有消息为根开 thread-scope 会话（例：外部平台先发上下文卡片再拉 bot）。
-    // 找不到可用消息或拉取失败 → 回退到下面的 reply-mode 路由。forcePrompt 路径不读。
-    const latestMessageAnchor = !forced && !opensOwnTopic && botCfg.autoStartOnGroupJoinAnchor === 'latest-message'
-      ? await resolveLatestMessageJoinAnchor(larkAppId, chatId)
+    const latestMessageAnchor = pending && !opensOwnTopic && botCfg.autoStartOnGroupJoinAnchor === 'latest-message'
+      ? pending.source.anchor
       : undefined;
     if (latestMessageAnchor) {
       anchor = latestMessageAnchor;
       scope = 'thread';
     } else if (opensOwnTopic) {
-      anchor = await sendMessage(larkAppId, chatId, joinSeedText, 'text');
+      anchor = await sendJoinSeed(joinSeedText);
+      if (pending) threadSeedId = anchor;
+      if (!current()) return;
       scope = 'thread';
     } else {
       anchor = chatId;
@@ -29678,7 +30043,7 @@ async function handleBotAdded(
     //   - thread scope：seed 消息本身就是可见锚点且是真实 om_ id，直接复用；
     //   - chat scope：没有任何消息存在，铸造 daemon-owned 合成 turn id（同 trigger
     //     会话的 trg_ 约定），仅作身份标识，不冒充用户消息 id。
-    const joinTurnId = scope === 'thread' ? anchor : `join_${randomUUID()}`;
+    const joinTurnId = scope === 'thread' ? anchor : `join_${shared && pending ? pending.request.id : randomUUID()}`;
     const dsKey = sessionKey(anchor, larkAppId);
     if (activeSessions.has(dsKey)) {
       logger.info(`[auto-start:入群] ${chatId.substring(0, 12)} 锚点已有会话，跳过`);
@@ -29686,6 +30051,7 @@ async function handleBotAdded(
     }
     const assistantSpawn = resolveAssistantSpawn(larkAppId, chatId, 'group', humanOperatorOpenId);
     if (assistantSpawn.kind === 'unclaimed') {
+      await decline();
       await notifyAssistantUnclaimed(larkAppId, chatId);
       return;
     }
@@ -29694,10 +30060,28 @@ async function handleBotAdded(
       && scope === 'chat';
 
     const { pinnedWorkingDir, pinnedFromBotDefault } = await resolvePinnedWorkingDir({ scope, anchor, chatId, chatType, larkAppId, assistantWorkDir: assistantSpawn.kind === 'owner' ? assistantSpawn.workDir : undefined });
+    if (pending && !shared) {
+      releaseAdmission = await acquireGroupJoinAdmission(larkAppId, chatId);
+      if (!current()) return;
+      if (pendingGroupJoinHasSession(larkAppId, pending.request)) {
+        await decline();
+        return;
+      }
+    }
     const autoWt = willAutoWorktree(larkAppId, pinnedWorkingDir, pinnedFromBotDefault);
     refreshCliVersion(botCfg);
 
-    const session = sessionStore.createSession(chatId, anchor, title, chatType);
+    const session = pending
+      ? sessionStore.createSession(chatId, anchor, title, chatType, scope, {
+          groupJoinStart: {
+            requestId: pending.request.id,
+            sourceMessageId: pending.source.messageId,
+            seedMessageId: shared ? undefined : threadSeedId,
+            dispatchState: 'prepared',
+          },
+        })
+      : sessionStore.createSession(chatId, anchor, title, chatType);
+    if (pending) rollbackDeferredJoin = async () => { await closeSessionHelper(session.sessionId); };
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
     const now = Date.now();
     session.larkAppId = larkAppId;
@@ -29756,8 +30140,10 @@ async function handleBotAdded(
       if (activeSessions.get(registration.key) === registration.owner) {
         groupJoinAnchorByChat.set(chatLiveKey, registration.key);
       }
+      await decline();
       return;
     }
+    if (!current()) return;
     if (ds.pendingRepo) {
       stageClaimedPendingRepoSetup(activeSessions, ds, {
         mode: autoWt ? 'auto_worktree' : 'picker',
@@ -29774,10 +30160,12 @@ async function handleBotAdded(
     );
     const joinBootstrapWasTakenOver = (): boolean => {
       const takenOver = (
-        joinReady?.cancelled === true
+        !current()
+        || joinReady?.cancelled === true
         || joinBootstrapExternallyTakenOver()
       );
       if (takenOver && ds.worker && !ds.worker.killed) {
+        rememberAdmission(false);
         logger.warn(
           `[auto-start:入群] ${chatId.substring(0, 12)} bootstrap 期间会话已由其它入口启动，让位且不再 refork`,
         );
@@ -29811,6 +30199,9 @@ async function handleBotAdded(
         logger.warn(`[auto-start:入群] timeout close failed for ${session.sessionId.substring(0, 8)}: ${err}`);
       });
     });
+    const primaryFacade = pending ? durableGroupJoinFacades.get(larkAppId) : undefined;
+    if (shared && !primaryFacade) throw new Error('durable group join Session facade unavailable');
+    let canonicalAdmission: DurableLarkAdmissionIdentity | undefined;
     const rollbackRegisteredJoinSession = async (): Promise<void> => {
       // closeSession transitions the row before its first await, but this
       // handler owns a caller-supplied registry too. Drop only our identity so
@@ -29821,7 +30212,52 @@ async function handleBotAdded(
       // 回滚（此时 get 为 undefined，no-op）；非 shared 路径在锚点登记之后
       // 回滚，不清掉会让后续 bot.added 带着 stale 锚点走进来。
       if (groupJoinAnchorByChat.get(chatLiveKey) === dsKey) groupJoinAnchorByChat.delete(chatLiveKey);
-      await closing;
+      rollbackDeferredJoin = undefined;
+      const closedLocally = await closing;
+      if (shared && (!closedLocally.ok || session.status !== 'closed')) {
+        throw new Error('could not verify local group join rollback');
+      }
+      if (primaryFacade && canonicalAdmission) {
+        const closed = await admitDurableLarkSession({
+          facade: primaryFacade, message: canonicalAdmission, session,
+        });
+        if (closed.kind !== 'committed') {
+          throw new Error(`could not close durable group join session: ${closed.kind}`);
+        }
+      }
+    };
+
+    if (pending) rollbackDeferredJoin = rollbackRegisteredJoinSession;
+    const rememberAdmission = (fromHistory = true): void => {
+      admitted = true;
+      if (!pending) return;
+      // Mark the actual Session rather than deriving an anchor from the source.
+      // The source ID can be a reply while the Session is at a bot's seed.
+      session.groupJoinStart = {
+        requestId: pending.request.id,
+        ...(fromHistory ? { sourceMessageId: pending.source.messageId } : {}),
+        admitted: true,
+      };
+      if (shared?.state) {
+        const plan = shared.state;
+        recordSharedCompletion = async () => {
+          // The first canonical admission precedes dispatch and cannot prove
+          // acceptance. Keep that proof independent of the chat receipt.
+          if (fromHistory && primaryFacade && canonicalAdmission) {
+            const result = await admitDurableLarkSession({
+              facade: primaryFacade, message: canonicalAdmission, session,
+              assertCurrent: shared.assertCurrent,
+            });
+            if (result.kind !== 'committed') throw new Error(`group join acceptance checkpoint failed: ${result.kind}`);
+          }
+          await shared.save({
+            ...plan, phase: 'completed', source: undefined, sessionKey: dsKey, sessionId: session.sessionId,
+            sourceMessageId: fromHistory ? plan.sourceMessageId : undefined,
+          });
+        };
+      }
+      sessionStore.updateSession(session);
+      if (!shared) finishPendingGroupJoin(larkAppId, pending.request);
     };
 
     // Shared-mode seed/reply authority is externally visible. Publish it only
@@ -29832,8 +30268,16 @@ async function handleBotAdded(
       if (!sharedReplyRootId) return;
       const messageId = sharedReplyRootId;
       sharedReplyRootId = undefined;
-      void deleteMessage(larkAppId, messageId);
+      withdrawSeed(messageId);
     };
+    if (pending) {
+      rollbackDeferredJoin = async () => {
+        withdrawSharedReplySeed();
+        await rollbackRegisteredJoinSession();
+      };
+    }
+    releaseAdmission?.();
+    releaseAdmission = undefined;
     // 首轮无真人入站消息。没有应用/机器人证据时，仍把拉 bot 入群的操作人登记
     // 为本轮 sender，schedule 等需要当前轮真人身份的命令据此归属，与
     // session.ownerOpenId 一致。isBot:false 只覆盖「没有 bot/app 证据」的
@@ -29855,20 +30299,65 @@ async function handleBotAdded(
       beginReplyTargetTurn(ds, sharedReplyRootId, sharedReplyRootId, new Date(now).toISOString(), joinTurnSenderOpts);
       sessionStore.updateSession(ds.session);
     };
+    const dispatchOpeningWorker = (availableBots: AvailableBot[]): boolean => {
+      sessionStore.markGroupJoinDispatchStarted(session);
+      // A throw from fork (or from its post-fork persistence) does not prove
+      // rejection. Keep this session and its seed so recovery cannot re-run it.
+      workerDispatchInProgress = true;
+      if (!shared) {
+        const started = forkReservedInitialSession(ds, availableBots, groupJoinTrustedCaller);
+        workerDispatchInProgress = false;
+        return started;
+      }
+      const admission: { result?: 'accepted' | 'deferred' | 'rejected' } = {};
+      const started = forkReservedInitialSession(ds, availableBots, groupJoinTrustedCaller, {
+        onAdmission(result) { admission.result = result; },
+      });
+      workerRejected = admission.result === 'rejected';
+      if (!workerRejected && (!started || admission.result === 'deferred')) return false;
+      workerDispatchInProgress = false;
+      return !workerRejected;
+    };
+    // Persist the daemon-origin turn under its actual route before a primary
+    // worker or deferred repo picker can emit output. Never claim a fake WS
+    // inbox event for a message observed only through history.
+    const prepareCanonicalAdmission = async (): Promise<boolean> => {
+      if (!primaryFacade || canonicalAdmission) {
+        if (shared) await shared.prove();
+        return !joinBootstrapWasTakenOver();
+      }
+      const turnId = ds.pendingTurnId;
+      if (!turnId) throw new Error('group join canonical turn is missing');
+      sessionStore.markGroupJoinDispatchStarted(session);
+      if (shared?.state) {
+        await shared.save({ ...shared.state, phase: 'dispatching', sessionKey: dsKey, sessionId: session.sessionId });
+      }
+      const identity = durableGroupJoinAdmissionIdentity(larkAppId, chatId, turnId);
+      const result = await admitDurableLarkSession({
+        facade: primaryFacade, message: identity, session,
+        assertCurrent() {
+          if (!current() || joinReady?.cancelled || joinBootstrapExternallyTakenOver()) {
+            throw new Error('group join route changed before canonical admission');
+          }
+        },
+      });
+      if (result.kind !== 'committed') throw new Error(`group join canonical admission failed: ${result.kind}`);
+      canonicalAdmission = identity;
+      if (shared) await shared.prove();
+      return !joinBootstrapWasTakenOver();
+    };
     if (needsSharedReply) {
       try {
-        sharedReplyRootId = await sendMessage(
-          larkAppId,
-          chatId,
-          joinSeedText,
-          'text',
-        );
+        sharedReplyRootId = await sendJoinSeed(joinSeedText);
       } catch (err: any) {
         logger.warn(`[auto-start:入群] ${chatId.substring(0, 12)} shared seed 发送失败：${err?.message ?? err}`);
         await rollbackRegisteredJoinSession();
         return;
       }
-      if (joinReady.cancelled) {
+      if (!current() || joinReady.cancelled) {
+        if (activeSessions.get(dsKey) === ds && ds.session.status === 'active' && ds.worker && !ds.worker.killed) {
+          rememberAdmission(false);
+        }
         // The send may have reached Lark even though its response exceeded the
         // local wait cap. Best-effort withdraw the now-ownerless shared seed.
         withdrawSharedReplySeed();
@@ -29881,9 +30370,14 @@ async function handleBotAdded(
         return;
       }
       if (ds.worker && !ds.worker.killed) {
+        rememberAdmission(false);
         withdrawSharedReplySeed();
         logger.warn(`[auto-start:入群] ${chatId.substring(0, 12)} shared seed 返回时会话已由其它入口启动，让位`);
         return;
+      }
+      if (session.groupJoinStart && !shared) {
+        session.groupJoinStart.seedMessageId = sharedReplyRootId;
+        sessionStore.updateSession(session);
       }
     }
     // Register the anchor so a later duplicate bot.added for this chat is deduped
@@ -29928,7 +30422,10 @@ async function handleBotAdded(
       }
       ds.initialStartPending = false; // pendingRepo/worktree now owns buffering
       armSharedReplyTarget();
+      if (primaryFacade && !await prepareCanonicalAdmission()) return;
+      sessionStore.markGroupJoinDispatchStarted(session);
       startAutoWorktreePending(ds, { anchor, baseDir: pinnedWorkingDir, title, prompt: promptBody, operatorOpenId: humanOperatorOpenId });
+      rememberAdmission();
       return;
     }
 
@@ -29950,7 +30447,10 @@ async function handleBotAdded(
         return;
       }
       armSharedReplyTarget();
-      forkReservedInitialSession(ds, availableBots, groupJoinTrustedCaller);
+      if (primaryFacade && !await prepareCanonicalAdmission()) return;
+      const started = dispatchOpeningWorker(availableBots);
+      if (pending && !started) return;
+      rememberAdmission();
       ds.pendingTurnId = undefined;
       ds.pendingChatContext = undefined;
       ds.pendingGroupJoinContext = undefined;
@@ -29968,6 +30468,8 @@ async function handleBotAdded(
     if (missingDir) {
       // Same shared-seed handling as the ordinary picker below.
       armSharedReplyTarget();
+      if (primaryFacade && !await prepareCanonicalAdmission()) return;
+      sessionStore.markGroupJoinDispatchStarted(session);
       const cardMessageId = await publishMissingStartDirPicker(ds, missingDir);
       if (joinBootstrapWasTakenOver()) {
         if (cardMessageId) {
@@ -29978,6 +30480,7 @@ async function handleBotAdded(
         if (!ds.worker || ds.worker.killed) withdrawSharedReplySeed();
         return;
       }
+      rememberAdmission();
       announcePendingRepoSession(ds);
       return;
     }
@@ -29992,6 +30495,8 @@ async function handleBotAdded(
       // immediately before its single network await; pendingRepo already makes
       // this a stable buffered state for normal inbound/scheduler paths.
       armSharedReplyTarget();
+      if (primaryFacade && !await prepareCanonicalAdmission()) return;
+      sessionStore.markGroupJoinDispatchStarted(session);
       let repoCardMessageId: string | undefined;
       try {
         repoCardMessageId = await sessionReply(anchor, cardJson, 'interactive', larkAppId);
@@ -30001,8 +30506,8 @@ async function handleBotAdded(
         // 重新 armSharedReplyTarget，所以这里既不撤 seed 也不动 reply target。
         logger.warn(`[auto-start:入群] ${chatId.substring(0, 12)} repo 卡发送失败（${err instanceof Error ? err.message : String(err)}），改用默认目录直接开工`);
       }
-      if (repoCardMessageId && joinBootstrapWasTakenOver()) {
-        void deleteMessage(larkAppId, repoCardMessageId);
+      if ((pending || repoCardMessageId) && joinBootstrapWasTakenOver()) {
+        if (repoCardMessageId) void deleteMessage(larkAppId, repoCardMessageId);
         // If another entry actually started this same ds, its output still owns
         // the shared seed we just armed. Preserve that root; closed/replaced
         // candidates may withdraw it.
@@ -30013,6 +30518,7 @@ async function handleBotAdded(
         repoCardPublished = true;
         ds.repoCardMessageId = repoCardMessageId;
         persistPendingRepoCardMessageId(ds, ds.repoCardMessageId);
+        rememberAdmission();
         announcePendingRepoSession(ds);
         logger.info(`[auto-start:入群] ${chatId.substring(0, 12)} 无默认目录，弹 repo 选择卡（${projects.length} 个项目）`);
       } else {
@@ -30033,7 +30539,10 @@ async function handleBotAdded(
         return;
       }
       armSharedReplyTarget();
-      forkReservedInitialSession(ds, availableBots, groupJoinTrustedCaller);
+      if (primaryFacade && !await prepareCanonicalAdmission()) return;
+      const started = dispatchOpeningWorker(availableBots);
+      if (pending && !started) return;
+      rememberAdmission();
       ds.pendingTurnId = undefined;
       ds.pendingChatContext = undefined;
       ds.pendingGroupJoinContext = undefined;
@@ -30041,12 +30550,33 @@ async function handleBotAdded(
       logger.info(`[auto-start:入群] ${chatId.substring(0, 12)} 无默认目录${projects.length > 0 ? '且 repo 卡不可用' : '且无可选项目'}，直接开工`);
     }
   } finally {
+    releaseAdmission?.();
     joinReady?.settle();
     autoStartJoinInFlight.delete(lockKey);
+    if (pending && !admitted && !workerDispatchInProgress) {
+      if (threadSeedId) withdrawSeed(threadSeedId);
+      await rollbackDeferredJoin?.();
+      if (workerRejected && shared?.state) {
+        await shared.save({ ...shared.state, phase: 'prepared', sessionKey: undefined, sessionId: undefined });
+      }
+    }
+    await recordSharedCompletion?.();
   }
 }
 
 export const __testOnly_handleBotAdded = handleBotAdded;
+export const __testOnly_pollPendingGroupJoins = pollPendingGroupJoins;
+export const __testOnly_cancelPendingGroupJoin = cancelPendingGroupJoin;
+export function __testOnly_registerDurableGroupJoin(
+  appId: string, shared: DurableGroupJoinCoordinator & { isHistoryLeader(): boolean }, facade: DurableSessionFacade,
+): () => void {
+  durableGroupJoins.set(appId, shared);
+  durableGroupJoinFacades.set(appId, facade);
+  return () => {
+    durableGroupJoins.delete(appId);
+    durableGroupJoinFacades.delete(appId);
+  };
+}
 
 /** Reverse-lookup a foreign bot's display name for a sender observed on this
  *  app's WS events. Priority:
@@ -30477,14 +31007,14 @@ async function handleThreadReply(
   // lock registry without occupying or mutating an active-session slot.
   const deliveryKey = `\u0000thread-delivery:${ctx.larkAppId}:${ctx.scope}:${ctx.runtimeRoutingAnchor ?? ctx.anchor}`;
   ctx.ingressAdmission ??= { admitted: false };
-  return withActiveSessionKeyLock(
+  return withGroupJoinIngress(ctx, () => withActiveSessionKeyLock(
     activeSessions,
     deliveryKey,
     () => withBotTurnAdmission(
       ctx.larkAppId,
       () => handleThreadReplyAdmitted(data, ctx, prepared, replay),
     ),
-  ).catch(err => notifyOrdinaryIngressFailure(ctx, err));
+  )).catch(err => notifyOrdinaryIngressFailure(ctx, err));
 }
 
 
@@ -36570,8 +37100,20 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         appId,
         () => handleBotAdded(chatId, operatorOpenId, appId),
       ),
-      handleChatGone: (chatId, appId, reason) =>
-        closeSessionsInGoneChat({ larkAppId: appId, chatId, reason, activeSessions }),
+      persistPrimaryGroupJoinMembership: async ({ chatId, appId, eventId, at, kind, operatorOpenId }) => {
+        const shared = durableGroupJoins.get(appId);
+        if (!shared) throw new Error('durable group join coordinator unavailable');
+        if (!groupJoinEnabled(appId, chatId) && (kind === 'added' || !await shared.read(chatId))) return;
+        if (typeof eventId !== 'string' || !eventId) throw new Error('primary group join membership is missing the Lark event ID');
+        await shared.membership(chatId, { id: eventId, ...(at === undefined ? {} : { at }), kind }, operatorOpenId);
+      },
+      handleChatGone: async (chatId, appId, reason) => {
+        try {
+          if (!durableGroupJoins.has(appId)) cancelPendingGroupJoin(appId, chatId);
+        } finally {
+          await closeSessionsInGoneChat({ larkAppId: appId, chatId, reason, activeSessions });
+        }
+      },
       handleChatMemberUserDeleted: (chatId, userOpenIds, appId) => handleAssistantOwnerLeft(appId, chatId, userOpenIds),
       handleDocComment: (ctx) => handleDocComment(ctx),
       handleVcMeetingPush: (ctx) => withBotTurnAdmission(
@@ -36859,6 +37401,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           durablePrimaryRuntimes.push(primaryRuntime);
           durablePrimaryEventRuntimes.push(eventRuntime);
           durablePrimaryRuntimeByApp.set(cfg.larkAppId, primaryRuntime);
+          durableGroupJoinFacades.set(cfg.larkAppId, primaryRuntime.session);
+          durableGroupJoins.set(cfg.larkAppId, {
+            ...createDurableGroupJoinCoordinator(durableCoordinationRuntime.store, cfg.larkAppId),
+            isHistoryLeader: () => primaryRuntime?.status().kind === 'leader',
+          });
           registerSessionContractPrimary(cfg.larkAppId, primaryRuntime.session, sessionId => {
             const ds = [...activeSessions.values()].find(value => value.larkAppId === cfg.larkAppId && value.session.sessionId === sessionId);
             if (ds) { retireWorkerProcessOnly(ds, 'session_contract_primary_fenced'); if (activeSessions.get(activeSessionKey(ds)) === ds) activeSessions.delete(activeSessionKey(ds)); }
@@ -37021,6 +37568,17 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   startHookAskReclaim();
 
   for (const startDispatcher of startEventDispatchers) startDispatcher();
+  const pollGroupJoinHistory = async (): Promise<void> => {
+    if (cfg.apiOnly) return;
+    try {
+      await pollPendingGroupJoins(cfg.larkAppId);
+    } catch (error) {
+      logger.warn(`[auto-start:入群] pending scan failed: ${error}`);
+    }
+  };
+  const groupJoinHistoryTimer = setInterval(() => { void pollGroupJoinHistory(); }, GROUP_JOIN_HISTORY_POLL_MS);
+  groupJoinHistoryTimer.unref();
+  void pollGroupJoinHistory();
   if (!cfg.apiOnly) void closeSessionsInGoneChatsOnStartup({ larkAppId: cfg.larkAppId, activeSessions });
   sendStartupWelcomeMessages(durableCoordinationRuntime?.mode ?? 'disabled');
   if (durableCoordinationRuntime?.mode === 'primary') {
@@ -37058,15 +37616,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         facade: runtime.session,
         store: durableCoordinationRuntime.store,
         inbound: {
-          eventType: admission.eventId.startsWith('im.message.updated_v1:')
-            ? 'lark.im.message.updated_v1'
-            : 'lark.im.message.receive_v1',
           eventId: admission.eventId,
           partitionKey: admission.partitionKey,
           larkAppId: admission.larkAppId,
           messageId: admission.messageId,
-          attempts: 1,
-          data: {},
         },
         message,
       });
@@ -38466,6 +39019,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     v3ProgressCardManager.close();
     clearInterval(maintenanceHeartbeat);
     ownerGroupFollower?.stop();
+    clearInterval(groupJoinHistoryTimer);
     clearInterval(docCommentPollTimer);
     oncallHandoffStopped = true;
     clearInterval(oncallHandoffTimer);
@@ -38672,6 +39226,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       }
     }
     setDurableBridgeFinalOutputHandler(undefined);
+    durableGroupJoinFacades.delete(cfg.larkAppId);
+    durableGroupJoins.delete(cfg.larkAppId);
     setDurableSessionSendHandler(null);
     setDurableSessionLifecycleHandler(null);
     setDurableSessionListHandler(null);
@@ -38757,11 +39313,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     clearInterval(grantExpirySweepTimer);
     clearInterval(bytedcliRenewalTimer);
     ownerGroupFollower?.stop();
+    clearInterval(groupJoinHistoryTimer);
     clearInterval(docCommentPollTimer);
     oncallHandoffStopped = true;
     clearInterval(oncallHandoffTimer);
     if (memoryDiagnostics) clearInterval(memoryDiagnostics);
     setDurableBridgeFinalOutputHandler(undefined);
+    durableGroupJoinFacades.delete(cfg.larkAppId);
+    durableGroupJoins.delete(cfg.larkAppId);
     setDurableSessionSendHandler(null);
     setDurableSessionLifecycleHandler(null);
     setDurableSessionListHandler(null);

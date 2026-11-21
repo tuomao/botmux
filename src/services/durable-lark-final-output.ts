@@ -1,7 +1,7 @@
 import type { DaemonSession } from '../core/types.js';
 import { beginFinalOutputDelivery } from '../core/final-output-delivery-drain.js';
 import type { DurableOutboxStore } from './durable-coordination.js';
-import type { DurableLarkMessageClaim } from './durable-inbox-shadow.js';
+import type { DurableLarkAdmissionIdentity } from './durable-lark-admission.js';
 import type { DurableSessionFacade } from './durable-session-facade.js';
 import {
   enqueueDurableLarkSessionOutput,
@@ -19,7 +19,7 @@ export function enqueueDurableLarkFinalOutput(input: {
   daemonSession: DaemonSession;
   facade: DurableSessionFacade;
   store: DurableOutboxStore;
-  inbound: DurableLarkMessageClaim;
+  inbound: DurableLarkAdmissionIdentity;
   message: DurableOutboxMessage;
   intervalMs?: number;
   signal?: AbortSignal;

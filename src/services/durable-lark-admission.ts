@@ -4,6 +4,25 @@ import type {
 } from './durable-coordination.js';
 import type { DurableLarkMessageClaim } from './durable-inbox-shadow.js';
 
+/** Stable identity used in the canonical Session lane. A group join discovered
+ * by history has a daemon origin and never stands in for a WS Inbox claim. */
+export type DurableLarkAdmissionIdentity = Pick<DurableLarkMessageClaim,
+  'eventId' | 'partitionKey' | 'larkAppId' | 'messageId'>;
+
+export function durableGroupJoinEventId(larkAppId: string, turnId: string): string {
+  return `botmux.lark.group_join:${larkAppId}:${turnId}`;
+}
+
+export function durableGroupJoinAdmissionIdentity(
+  larkAppId: string, chatId: string, turnId: string,
+): DurableLarkAdmissionIdentity {
+  return {
+    larkAppId, messageId: turnId,
+    eventId: durableGroupJoinEventId(larkAppId, turnId),
+    partitionKey: `lark-message-routing:${larkAppId}:${chatId}`,
+  };
+}
+
 export const DURABLE_LARK_ADMISSION_RECEIPT_VERSION = 1 as const;
 
 /**
@@ -53,7 +72,7 @@ function timestamp(value: unknown, name: string): number {
   return value as number;
 }
 
-function expectedIdentity(message: DurableLarkMessageClaim): Pick<
+function expectedIdentity(message: DurableLarkAdmissionIdentity): Pick<
   DurableLarkAdmissionReceipt,
   'eventId' | 'partitionKey' | 'larkAppId'
 > {
@@ -66,7 +85,7 @@ function expectedIdentity(message: DurableLarkMessageClaim): Pick<
 
 /** Build a receipt from the exact fenced Session mutation result. */
 export function durableLarkAdmissionReceipt(input: {
-  message: DurableLarkMessageClaim;
+  message: DurableLarkAdmissionIdentity;
   lease: SessionLease;
   record: DurableSessionRecord;
 }): DurableLarkAdmissionReceipt {

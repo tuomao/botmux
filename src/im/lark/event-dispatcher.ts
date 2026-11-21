@@ -4356,6 +4356,15 @@ export interface EventHandlers {
    *  based on the bot's `autoStartOnGroupJoin` toggle + allowedUser membership.
    *  Best-effort fire-and-forget. `operatorOpenId` is who added the bot. */
   handleBotAdded?: (chatId: string, operatorOpenId: string | undefined, larkAppId: string) => Promise<void>;
+  /** Primary membership must reach shared storage before the SDK ACK. */
+  persistPrimaryGroupJoinMembership?: (input: {
+    chatId: string;
+    appId: string;
+    eventId?: string;
+    at?: number;
+    kind: 'added' | 'gone';
+    operatorOpenId?: string;
+  }) => Promise<void>;
   /** The chat was disbanded (`im.chat.disbanded_v1`) or this bot was removed
    *  from it (`im.chat.member.bot.deleted_v1`). Runs after the event ACK, once
    *  per event id. Each bot's daemon receives its own copy. */
@@ -7680,15 +7689,31 @@ export function createLarkEventDispatcherRuntime(
     return ack;
   };
 
-  const scheduleChatGone = (eventType: string, data: any, reason: 'disbanded' | 'bot_removed'): void => {
+  const persistJoinMembership = (
+    data: any, chatId: string, kind: 'added' | 'gone', operatorOpenId?: string,
+  ): Promise<void> | undefined => {
+    const persist = handlers.persistPrimaryGroupJoinMembership;
+    if (!runtimeOptions.enqueuePrimary || !persist) return;
+    const eventId = eventIdForKey(data);
+    const time = Number(data?.header?.create_time ?? data?.create_time);
+    return persist({ chatId, appId: larkAppId, eventId, kind, operatorOpenId,
+      ...(Number.isSafeInteger(time) && time > 0 ? { at: time } : {}) });
+  };
+
+  const scheduleChatGone = (eventType: string, data: any, reason: 'disbanded' | 'bot_removed') => {
     const chatId: unknown = data?.chat_id;
     const handleChatGone = handlers.handleChatGone;
     if (typeof chatId !== 'string' || !chatId || !handleChatGone) return;
-    scheduleAckSafeEvent(
-      `${eventType}:${larkAppId}:${eventIdForKey(data) ?? unkeyableEventKey()}`,
-      () => handleChatGone(chatId, larkAppId, reason),
-      `${eventType} event`,
-    );
+    const schedule = () => {
+      scheduleAckSafeEvent(
+        `${eventType}:${larkAppId}:${eventIdForKey(data) ?? unkeyableEventKey()}`,
+        () => handleChatGone(chatId, larkAppId, reason),
+        `${eventType} event`,
+      );
+    };
+    const persisted = persistJoinMembership(data, chatId, 'gone');
+    if (persisted) return persisted.then(schedule);
+    schedule();
   };
 
   const eventDispatcher = new Lark.EventDispatcher({}).register({
@@ -7707,48 +7732,54 @@ export function createLarkEventDispatcherRuntime(
       // 「拉了别的 bot 进群→存量 bot 陈旧」方向无事件信号,靠「消息 @ 了别的
       // 成员时 revalidateSolo 重查人数」+ TTL 兜底。
       if (chatIdForKey) invalidateChatStats(larkAppId, chatIdForKey);
-      scheduleAckSafeEvent(eventKey, async () => {
-      try {
-        const chatId: string | undefined = data?.chat_id;
-        const operatorOpenId: string | undefined = data?.operator_id?.open_id;
-        if (!chatId) return;
-        // 拉新群时静默带进来的管家（决策看板）：只是进群好之后用自己的身份发消息，
-        // 这次入群不跑入群钩子 / 入群命令 / 拉 owner / 自动开工，不发言也不开会话。
-        if (isStewardSilentJoin(config.session.dataDir, larkAppId, chatId)) {
-          logger.info(`[steward-join] joined chat=${chatId.substring(0, 12)} silently as a steward; skipping group-join actions`);
-          return;
-        }
-        logger.info(`[auto-start:入群] bot added to chat=${chatId.substring(0, 12)} by ${String(operatorOpenId ?? '?').substring(0, 12)}`);
-        // chat.bot_added 观察钩子：拉群信号（应急群自动化的触发点之一）。
-        // 放在 scheduleAckSafeEvent 的去重 claim 之后，重推不会重复发射。
+      const work = async () => {
         try {
-          emitHookEvent('chat.bot_added', { larkAppId, chatId, operatorOpenId });
-        } catch (err) {
-          logger.debug(`[hooks:${larkAppId}] chat.bot_added emit failed: ${err}`);
-        }
-        // 主动开工 — 入群执行命令（bots.json groupJoinCommand，不经 CLI/LLM）。
-        // 不受 autoStartOnGroupJoin / allowedUser 在群闸约束，两者独立。
-        try {
-          const joinCfg = getBot(larkAppId).config;
-          const joinCommand = joinCfg.groupJoinCommand?.trim();
-          if (joinCfg.groupJoinCommandEnabled === true && joinCommand) {
-            runGroupJoinCommand(joinCommand, { larkAppId, chatId, operatorOpenId });
+          const chatId: string | undefined = data?.chat_id;
+          const operatorOpenId: string | undefined = data?.operator_id?.open_id;
+          if (!chatId) return;
+          // 拉新群时静默带进来的管家（决策看板）：只是进群好之后用自己的身份发消息，
+          // 这次入群不跑入群钩子 / 入群命令 / 拉 owner / 自动开工，不发言也不开会话。
+          if (isStewardSilentJoin(config.session.dataDir, larkAppId, chatId)) {
+            logger.info(`[steward-join] joined chat=${chatId.substring(0, 12)} silently as a steward; skipping group-join actions`);
+            return;
           }
+          logger.info(`[auto-start:入群] bot added to chat=${chatId.substring(0, 12)} by ${String(operatorOpenId ?? '?').substring(0, 12)}`);
+          // chat.bot_added 观察钩子：拉群信号（应急群自动化的触发点之一）。
+          // 放在 scheduleAckSafeEvent 的去重 claim 之后，重推不会重复发射。
+          try {
+            emitHookEvent('chat.bot_added', { larkAppId, chatId, operatorOpenId });
+          } catch (err) {
+            logger.debug(`[hooks:${larkAppId}] chat.bot_added emit failed: ${err}`);
+          }
+          // 主动开工 — 入群执行命令（bots.json groupJoinCommand，不经 CLI/LLM）。
+          // 不受 autoStartOnGroupJoin / allowedUser 在群闸约束，两者独立。
+          try {
+            const joinCfg = getBot(larkAppId).config;
+            const joinCommand = joinCfg.groupJoinCommand?.trim();
+            if (joinCfg.groupJoinCommandEnabled === true && joinCommand) {
+              runGroupJoinCommand(joinCommand, { larkAppId, chatId, operatorOpenId });
+            }
+          } catch (err) {
+            logger.warn(`[group-join-command:${larkAppId}] skipped: ${err}`);
+          }
+          // 进群先自动拉 owner（不受任何开工开关影响，失败仅日志）：bot 应始终
+          // 处于 owner 可见的群里。放在 handleBotAdded 之前，让 autoStart 的
+          // D7「群内需有 allowedUser」闸能吃到刚拉进来的 owner。
+          await autoInviteOwnerOnGroupJoin(larkAppId, chatId, operatorOpenId)
+            .catch(err => logger.warn(`[groups] autoInviteOwner error (bot=${larkAppId} chat=${chatId}): ${err?.message ?? err}`));
+          // 重新入群立即解除该群监听熔断，不必等 10 分钟慢探测。
+          listenerChatSucceeded(larkAppId, chatId);
+          await handlers.handleBotAdded?.(chatId, operatorOpenId, larkAppId);
         } catch (err) {
-          logger.warn(`[group-join-command:${larkAppId}] skipped: ${err}`);
+          logger.error(`Error handling bot-added event: ${err}`);
         }
-        // 进群先自动拉 owner（不受任何开工开关影响，失败仅日志）：bot 应始终
-        // 处于 owner 可见的群里。放在 handleBotAdded 之前，让 autoStart 的
-        // D7「群内需有 allowedUser」闸能吃到刚拉进来的 owner。
-        await autoInviteOwnerOnGroupJoin(larkAppId, chatId, operatorOpenId)
-          .catch(err => logger.warn(`[groups] autoInviteOwner error (bot=${larkAppId} chat=${chatId}): ${err?.message ?? err}`));
-        // 重新入群立即解除该群监听熔断，不必等 10 分钟慢探测。
-        listenerChatSucceeded(larkAppId, chatId);
-        await handlers.handleBotAdded?.(chatId, operatorOpenId, larkAppId);
-      } catch (err) {
-        logger.error(`Error handling bot-added event: ${err}`);
+      };
+      const schedule = () => { scheduleAckSafeEvent(eventKey, work, 'bot-added event'); };
+      if (chatIdForKey && !isStewardSilentJoin(config.session.dataDir, larkAppId, chatIdForKey)) {
+        const persisted = persistJoinMembership(data, chatIdForKey, 'added', operatorForKey);
+        if (persisted) return persisted.then(schedule);
       }
-      }, 'bot-added event');
+      schedule();
     },
     // bot.deleted 同样只推给被移出的 bot 自己的 app——清自己的 key 即可(语义
     // 同 bot.added:进程边界上够不到兄弟 daemon;「别的 bot 离群→存量 bot
@@ -7762,11 +7793,11 @@ export function createLarkEventDispatcherRuntime(
         try { new OwnerGroupFollowStore(config.session.dataDir, larkAppId).removed(chatId); }
         catch { logger.warn('[owner-group-follow] failed to record bot removal'); }
       }
-      scheduleChatGone('im.chat.member.bot.deleted_v1', data, 'bot_removed');
+      return scheduleChatGone('im.chat.member.bot.deleted_v1', data, 'bot_removed');
     },
     // 群解散推给群内每个订阅了它的 bot,各自关自己的会话。
     [CHAT_DISBANDED_EVENT]: (data: any) => {
-      scheduleChatGone(CHAT_DISBANDED_EVENT, data, 'disbanded');
+      return scheduleChatGone(CHAT_DISBANDED_EVENT, data, 'disbanded');
     },
     'im.chat.member.user.added_v1': (data: any) => {
       const chatId: string | undefined = data?.chat_id;

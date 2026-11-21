@@ -11,6 +11,12 @@
  * dispatcher / daemon and calls into these predicates.
  */
 import { t, type Locale } from '../i18n/index.js';
+import type { Session } from '../types.js';
+
+/** Only an explicit pre-dispatch checkpoint proves the join can be retried. */
+export function isPreparedGroupJoinSession(session: Session): boolean {
+  return session.groupJoinStart?.dispatchState === 'prepared' && !session.groupJoinStart.admitted;
+}
 
 /** Per-bot auto-start preferences, resolved from BotConfig. */
 export interface AutoStartPrefs {
@@ -128,17 +134,13 @@ export async function waitForAllowedUserInChat(opts: {
  */
 export type GroupJoinAnchorMode = 'reply-mode' | 'latest-message';
 
-/** How many newest chat messages the latest-message anchor inspects. */
-export const GROUP_JOIN_ANCHOR_SCAN_LIMIT = 20;
-
 /**
  * 场景① latest-message anchor: pick the thread root for the newest message the
  * bot can thread under, from a chat-container listing (any order — sorted by
  * create_time here). Skips system events (e.g. "X added the bot"), recalled
  * messages and this bot's own messages (an earlier greeting must not become the
  * anchor). A message already inside a native topic (root_id + thread_id)
- * resolves to that topic's root. Returns undefined when nothing qualifies so
- * the caller falls back to the reply-mode routing.
+ * resolves to that topic's root. Returns undefined when nothing qualifies.
  *
  * `selfOpenId` is the bot's own open_id in this app. In the im/v1/messages
  * history listing, a message sent by THIS bot comes back with sender.id in
@@ -147,20 +149,41 @@ export const GROUP_JOIN_ANCHOR_SCAN_LIMIT = 20;
  * as workflow-draft-daemon's findRootCards). Matching only the app_id lets the
  * bot's own earlier top-level message win the anchor on a re-add.
  */
+export interface GroupJoinSourceMessage {
+  messageId: string;
+  anchor: string;
+  type?: string;
+  content?: string;
+}
+
+export function pickGroupJoinSourceMessage(
+  messages: readonly any[],
+  larkAppId: string,
+  selfOpenId?: string,
+): GroupJoinSourceMessage | undefined {
+  const newestFirst = [...messages].sort((a, b) => (Number(b?.create_time) || 0) - (Number(a?.create_time) || 0));
+  for (const message of newestFirst) {
+    if (typeof message?.message_id !== 'string' || !message.message_id || message.deleted === true) continue;
+    const type = message.msg_type ?? message.message_type;
+    if (type === 'system') continue;
+    const senderId = message.sender?.id;
+    if (senderId === larkAppId || (!!selfOpenId && senderId === selfOpenId)) continue;
+    return {
+      messageId: message.message_id,
+      anchor: typeof message.root_id === 'string' && message.root_id && message.thread_id
+        ? message.root_id
+        : message.message_id,
+      ...(typeof type === 'string' ? { type } : {}),
+      ...(typeof message.body?.content === 'string' ? { content: message.body.content.slice(0, 2_000) } : {}),
+    };
+  }
+  return undefined;
+}
+
 export function pickGroupJoinAnchorMessageId(
   messages: readonly any[],
   larkAppId: string,
   selfOpenId?: string,
 ): string | undefined {
-  const newestFirst = [...messages].sort((a, b) => (Number(b?.create_time) || 0) - (Number(a?.create_time) || 0));
-  for (const m of newestFirst) {
-    if (typeof m?.message_id !== 'string' || !m.message_id) continue;
-    if (m.deleted === true) continue;
-    if ((m.msg_type ?? m.message_type) === 'system') continue;
-    const senderId = m.sender?.id;
-    if (senderId === larkAppId || (!!selfOpenId && senderId === selfOpenId)) continue;
-    if (typeof m.root_id === 'string' && m.root_id && typeof m.thread_id === 'string' && m.thread_id) return m.root_id;
-    return m.message_id;
-  }
-  return undefined;
+  return pickGroupJoinSourceMessage(messages, larkAppId, selfOpenId)?.anchor;
 }

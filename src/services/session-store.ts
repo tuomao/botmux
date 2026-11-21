@@ -2303,16 +2303,33 @@ function buildNewSession(
   return session;
 }
 
+/** Checkpoint before a startup effect may run, including worker takeovers. */
+export function markGroupJoinDispatchStarted(session: Session): void {
+  const join = session.groupJoinStart;
+  if (join?.dispatchState !== 'prepared' || join.admitted) return;
+  session.groupJoinStart = { ...join, dispatchState: 'dispatching' };
+  try {
+    updateSession(session);
+  } catch (error) {
+    session.groupJoinStart = join;
+    throw error;
+  }
+}
+
 export function createSession(
   chatId: string,
   rootMessageId: string,
   title: string,
   chatType?: 'group' | 'p2p',
   scope?: 'thread' | 'chat',
-  intent: { source?: SessionCreationSource; inherit?: Session; messageListenerRun?: Session['messageListenerRun'] } = {},
+  intent: {
+    source?: SessionCreationSource; inherit?: Session; messageListenerRun?: Session['messageListenerRun'];
+    groupJoinStart?: Session['groupJoinStart'];
+  } = {},
 ): Session {
   loadForWrite();
   const session = buildNewSession(chatId, rootMessageId, title, chatType, scope, intent);
+  if (intent.groupJoinStart) session.groupJoinStart = intent.groupJoinStart;
   persistRow(session);
   sessions.set(session.sessionId, session);
   logger.info(`Created session ${session.sessionId} (thread: ${rootMessageId})`);
